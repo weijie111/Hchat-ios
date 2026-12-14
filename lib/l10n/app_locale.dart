@@ -540,6 +540,8 @@ class AppLocalizations {
       'convSetHistoryCleared': '聊天记录已删除',
       'callPermCamTitle': '无法打开摄像头',
       'callPermCamMsg': '摄像头权限已被拒绝，请在系统设置中开启后重新拨打。',
+      'callPermMicTitle': '无法使用麦克风',
+      'callPermMicMsg': '麦克风权限已被拒绝，请在系统设置中开启后重新拨打。',
       'clearHistoryTitle': '删除聊天记录',
       'clearSheetTitleFmt': '清空与 {name} 的聊天记录？',
       'clearSheetSub': '此操作无法撤销',
@@ -1257,6 +1259,7 @@ class AppLocalizations {
       'webBrowserRefreshPage': '刷新页面',
       'webViewHintCleartext': 'Android 已放行明文 HTTP，但仍被拦截，请确认 URL 协议正确。',
       'webViewHintDefault': '页面加载失败，可尝试在浏览器中打开。',
+      'webViewHintDns': '无法解析该网址的域名，可能是网站已失效或当前网络 DNS 异常。请检查网络，或联系管理员确认网址是否正确。',
       'webViewHintOrb':
           '页面类型被浏览器安全策略拦截（常见原因：服务器未按 HTML 返回 Content-Type）。可尝试在浏览器中打开。',
       'webViewLoadFailed': '加载失败',
@@ -2768,6 +2771,9 @@ class AppLocalizations {
       'videoCallMicrophone': 'Mic',
       'videoCallMuted': 'Muted',
       'videoCallNeedPermissions': 'Mic/camera permission required',
+      'callPermMicTitle': 'Microphone unavailable',
+      'callPermMicMsg':
+          'Microphone permission is off. Enable it in Settings and call again.',
       'videoCallCamFallback':
           'No camera found or permission denied — switched to voice call (you can still see the other side)',
       'videoCallPeerCancelled': 'The other party canceled',
@@ -2867,6 +2873,7 @@ class AppLocalizations {
       'webViewHintCleartext':
           'Android allows cleartext HTTP, but it was still blocked. Please verify the URL protocol.',
       'webViewHintDefault': 'Page failed to load. Try opening it in a browser.',
+      'webViewHintDns': 'The domain of this URL could not be resolved. The site may be down or the network DNS is misconfigured. Please check your network, or contact the administrator to verify the URL.',
       'webViewHintOrb':
           'Blocked by browser security policy (server did not return HTML Content-Type). Try opening in a browser.',
       'webViewLoadFailed': 'Load failed',

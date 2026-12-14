@@ -1292,13 +1292,49 @@ class _ChatPageState extends State<ChatPage> {
     return raw.replaceAll('\n', ' ').trim();
   }
 
-  // 点消息气泡里的头像：看资料 / 加好友（复用扫个人码落地页）
+  /// 点头像看全屏大图（2026-12-08，微信式）：
+  /// 有头像 URL → 全屏可缩放预览，底部「查看资料」按钮进资料页；
+  /// 无头像 URL（占位头像）→ 直接进资料页。
+  void _openAvatarViewer(String rawUrl, String uid) {
+    final url = AppConfig.assetUrl(rawUrl);
+    if (url.trim().isEmpty) {
+      _openMemberProfile(uid);
+      return;
+    }
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => ImageViewerPage(
+        url: url,
+        onProfileTap: (uid.isNotEmpty && uid != '-1')
+            ? () {
+                Navigator.of(context).pop();
+                _openMemberProfile(uid);
+              }
+            : null,
+      ),
+    ));
+  }
+
+  // 点消息气泡里的头像：看资料 / 加好友
   // 群隐私开启（且我是被限制的普通成员）时拦截并提示。
+  //
+  // 2026-12-15 修复（iOS 用户反馈：单聊点头像「提示用户不存在 / 无法放大」）：
+  // 单聊对方必然是好友，此前却一律走 UserQrProfilePage（扫个人码的**陌生人**
+  // 落地页，内部 userDetail(uid) 拿 msg.senderId 去查，查不到就整页报
+  // 「用户不存在」）。单聊改为直接进 V2 好友资料页 FriendDetailPage.fromConv
+  // （与右上角「…」_openSettings 同口径，用当前会话快照构造，不依赖 senderId），
+  // 群聊/频道仍走 UserQrProfilePage（群成员可能是陌生人，需「加好友」入口）。
   void _openMemberProfile(String uid) {
     if (uid.isEmpty || uid == '-1') return; // 空或虚拟小助手不处理
     if (isGroup && _privacyOn) {
       AppDialogs.toast(context,
           AppLocalizations.of(context).t('groupPrivacyProfileBlocked'));
+      return;
+    }
+    // 单聊（非群、非频道）→ 直接进好友资料页，避免陌生人落地页误判「用户不存在」
+    if (!isGroup && !isChannel) {
+      Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) =>
+              FriendDetailPage.fromConv(conv: widget.conv, myId: widget.myId)));
       return;
     }
     Navigator.of(context).push(
@@ -3121,13 +3157,24 @@ class _ChatPageState extends State<ChatPage> {
       final perms = await CallPermissions.ensureForVideoSplit();
       if (!perms.mic) {
         if (!mounted) return;
+        // 麦克风是通话底线。永久拒绝（OPPO/vivo 常见：拒绝一次或系统
+        // 隐私管控后 request 不再弹窗）时引导去设置，否则仅提示。
+        if (perms.micPermanent && !kIsWeb) {
+          final go = await AppDialogs.confirm(
+            context,
+            title: _t('callPermMicTitle'),
+            message: _t('callPermMicMsg'),
+            confirmText: _t('scanCamOpenSettings'),
+          );
+          if (go == true) await CallPermissions.openSettings();
+          return;
+        }
         AppDialogs.toast(context, _t('videoCallNeedPermissions'));
         return;
       }
       if (!perms.cam) {
         if (!kIsWeb) {
-          final st = await Permission.camera.status;
-          if (st.isPermanentlyDenied && mounted) {
+          if (perms.camPermanent && mounted) {
             final go = await AppDialogs.confirm(
               context,
               title: _t('callPermCamTitle'),
@@ -3145,6 +3192,17 @@ class _ChatPageState extends State<ChatPage> {
       final ok = await CallPermissions.ensureForVoice();
       if (!ok) {
         if (!mounted) return;
+        // 语音通话麦克风永久拒绝时引导去设置
+        if (await CallPermissions.micPermanentlyDenied() && !kIsWeb) {
+          final go = await AppDialogs.confirm(
+            context,
+            title: _t('callPermMicTitle'),
+            message: _t('callPermMicMsg'),
+            confirmText: _t('scanCamOpenSettings'),
+          );
+          if (go == true) await CallPermissions.openSettings();
+          return;
+        }
         AppDialogs.toast(context, _t('videoCallNeedPermissions'));
         return;
       }
@@ -4839,6 +4897,8 @@ class _ChatPageState extends State<ChatPage> {
                         moneyClaimed: _claimedMoneyIds.contains(m.msgId),
                         onMoneyTap: () => _claimMoney(m),
                         onAvatarTap: (uid) => _openMemberProfile(uid),
+                        // 点头像看全屏大图（2026-12-08）：大图页「查看资料」再进资料页
+                        onAvatarView: (url, uid) => _openAvatarViewer(url, uid),
                         onReplyJump: _jumpToReply,
                         // 引用条文案：发送方 / 接收方同一出口；快照缺失时本地兜底（R-10）
                         replyPreviewFor: _replyPreviewFor,
@@ -5732,6 +5792,9 @@ class _MsgRow extends StatelessWidget {
   final bool moneyClaimed; // 红包/转账已领取
   final VoidCallback? onMoneyTap; // 红包/转账点击领取
   final ValueChanged<String>? onAvatarTap; // 点头像看资料/加好友（群隐私拦截在外层）
+  /// 点头像看全屏大图（2026-12-08）：携带 (头像URL, uid)。传了优先走这里，
+  /// 大图页底部「查看资料」按钮再进资料页；未传则回落 [onAvatarTap] 直接进资料页。
+  final void Function(String avatarUrl, String uid)? onAvatarView;
   final ValueChanged<String>? onReplyJump; // 点引用条：携带被引用消息 msgId
   /// 引用条文案解析器（含本地兜底）：由 ChatPage 注入（_ChatPageState._replyPreviewFor）。
   /// 为 null 时回落 ChatMsg 自带的快照逻辑，保持本组件可独立复用。
@@ -5773,6 +5836,7 @@ class _MsgRow extends StatelessWidget {
     this.moneyClaimed = false,
     this.onMoneyTap,
     this.onAvatarTap,
+    this.onAvatarView,
     this.onReplyJump, // 点引用条 → 跳到被引用消息
     this.replyPreviewFor, // 引用条文案解析（含本地兜底）
     this.onFileTap,
@@ -5787,6 +5851,21 @@ class _MsgRow extends StatelessWidget {
     this.onE2Decrypted,
     this.translateEnabled = false,
   });
+
+  /// 点头像（2026-12-08）：优先全屏看大图（带「查看资料」入口），
+  /// 未注入 onAvatarView 时回落直接进资料页（旧行为）。
+  void _onAvatarTap(String uid) {
+    final view = onAvatarView;
+    if (view == null) {
+      onAvatarTap?.call(uid);
+      return;
+    }
+    final rawUrl = isMine
+        ? myAvatar
+        : (showSenderName ? senderAvatar : peerAvatar);
+    final url = AppConfig.assetUrl(rawUrl);
+    view(url, uid);
+  }
 
   /// 微信式上传进度（2026-09-17）：sending 且进度<1 的图片/文件气泡，
   /// 叠半透明遮罩 + 百分比 + 细进度条。文字等其他类型不走这里（发送即达）。
@@ -6114,7 +6193,7 @@ class _MsgRow extends StatelessWidget {
         children: [
           if (!isMine) ...[
             GestureDetector(
-              onTap: () => onAvatarTap?.call(msg.senderId),
+              onTap: () => _onAvatarTap(msg.senderId),
               child: _avatar(senderColor, senderText),
             ),
             const SizedBox(width: 8),
@@ -6279,7 +6358,7 @@ class _MsgRow extends StatelessWidget {
           if (isMine) ...[
             const SizedBox(width: 8),
             GestureDetector(
-              onTap: () => onAvatarTap?.call(myId),
+              onTap: () => _onAvatarTap(myId),
               child: _avatar(senderColor, senderText),
             ),
           ],

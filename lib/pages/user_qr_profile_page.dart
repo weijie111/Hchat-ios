@@ -7,6 +7,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_avatar.dart';
 import '../widgets/app_dialogs.dart';
 import 'friend_detail_page.dart';
+import 'image_viewer_page.dart'; // 点头像看全屏大图（2026-12-08）
 
 /// 扫个人二维码落地页（微信逻辑）：
 /// - 扫的是自己的码 → 提示后返回
@@ -161,20 +162,30 @@ class _UserQrProfilePageState extends State<UserQrProfilePage> {
                       ),
                       child: Column(
                         children: [
-                          Container(
-                            width: 64,
-                            height: 64,
-                            clipBehavior: Clip.antiAlias,
-                            decoration: const BoxDecoration(
-                              color: AppTheme.primary,
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: AppAvatar(
-                              url: avatar,
-                              name: name,
-                              size: 64,
-                              background: AppTheme.primary,
+                          GestureDetector(
+                            // 点头像看全屏大图（2026-12-08）
+                            onTap: avatar.isEmpty
+                                ? null
+                                : () => Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                          builder: (_) => ImageViewerPage(
+                                              url: AppConfig.assetUrl(avatar))),
+                                    ),
+                            child: Container(
+                              width: 64,
+                              height: 64,
+                              clipBehavior: Clip.antiAlias,
+                              decoration: const BoxDecoration(
+                                color: AppTheme.primary,
+                                shape: BoxShape.circle,
+                              ),
+                              alignment: Alignment.center,
+                              child: AppAvatar(
+                                url: avatar,
+                                name: name,
+                                size: 64,
+                                background: AppTheme.primary,
+                              ),
                             ),
                           ),
                           const SizedBox(height: 10),

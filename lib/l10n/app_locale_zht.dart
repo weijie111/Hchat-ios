@@ -410,6 +410,8 @@ const Map<String, String> zhTDict = {
   'convSetHistoryCleared': '聊天記錄已刪除',
   'callPermCamTitle': '無法開啟攝像頭',
   'callPermCamMsg': '攝像頭權限已被拒絕，請在系統設定中開啟後重新撥打。',
+  'callPermMicTitle': '無法使用麥克風',
+  'callPermMicMsg': '麥克風權限已被拒絕，請在系統設定中開啟後重新撥打。',
   'clearHistoryTitle': '刪除聊天記錄',
   'clearSheetTitleFmt': '清空與 {name} 的聊天記錄？',
   'clearSheetSub': '此操作無法撤銷',
@@ -1101,6 +1103,7 @@ const Map<String, String> zhTDict = {
   'webBrowserRefreshPage': '重新整理頁面',
   'webViewHintCleartext': 'Android 已放行明文 HTTP，但仍被攔截，請確認 URL 協定正確。',
   'webViewHintDefault': '頁面載入失敗，可嘗試在瀏覽器中開啟。',
+  'webViewHintDns': '無法解析該網址的網域，可能是網站已失效或目前網路 DNS 異常。請檢查網路，或聯絡管理員確認網址是否正確。',
   'webViewHintOrb':
       '頁面類型被瀏覽器安全策略攔截（常見原因：伺服器未按 HTML 回傳 Content-Type）。可嘗試在瀏覽器中開啟。',
   'webViewLoadFailed': '載入失敗',

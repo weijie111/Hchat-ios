@@ -4,10 +4,12 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_locale.dart';
 import '../services/api_client.dart';
+import '../services/push_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_dialogs.dart';
@@ -235,6 +237,9 @@ class _AboutPageState extends State<AboutPage> {
               ],
             ),
           ),
+          const SizedBox(height: 16),
+          // 推送诊断：极光 RegistrationID + alias 绑定状态（排障用，点击复制）
+          if (!kIsWeb) _pushDiagCard(),
           const SizedBox(height: 24),
           Center(
             child: Text(
@@ -242,7 +247,7 @@ class _AboutPageState extends State<AboutPage> {
                 style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
           ),
           const SizedBox(height: 16),
-          if (!kIsWeb && !Platform.isIOS && _androidUrl.isNotEmpty)
+          if (_androidUrl.isNotEmpty)
             _linkRow(Icons.android, t('meAndroidDownload'), _androidUrl),
           if (_iosUrl.isNotEmpty)
             _linkRow(Icons.apple, t('meIosDownload'), _iosUrl),
@@ -275,6 +280,76 @@ class _AboutPageState extends State<AboutPage> {
       AppDialogs.toast(
           context, t('meAlreadyLatestVersion', {'version': _currentVersion}));
     }
+  }
+
+  /// 推送诊断卡片：展示极光 RegistrationID 与 alias 绑定状态，
+  /// 点击复制诊断文本（发给开发定位离线推送问题）。
+  /// RegistrationID 为空 = SDK 没注册到极光服务器（先查 entitlements/证书环境）；
+  /// ID 有值但服务端按 alias 查不到设备 = setAlias 没生效（看绑定状态文案）。
+  Widget _pushDiagCard() {
+    final push = PushService.instance;
+    final t = AppLocalizations.of(context).t;
+    return ValueListenableBuilder<String>(
+      valueListenable: push.diag,
+      builder: (context, diag, _) => ValueListenableBuilder<String>(
+        valueListenable: push.regId,
+        builder: (context, rid, __) {
+          final scheme = Theme.of(context).colorScheme;
+          return InkWell(
+            onTap: () {
+              Clipboard.setData(ClipboardData(
+                  text:
+                      'regId=$rid\ndiag=$diag\nversion=$_currentVersion\nplatform=${Platform.operatingSystem}'));
+              AppDialogs.toast(context, t('meCopied'));
+            },
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.notifications_outlined,
+                          size: 18, color: scheme.onSurfaceVariant),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(t('pushDiagTitle'),
+                            style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface)),
+                      ),
+                      Icon(Icons.content_copy,
+                          size: 14, color: scheme.onSurfaceVariant),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '${t('pushDiagRegId')}: ${rid.isEmpty ? t('pushDiagRegEmpty') : rid}',
+                    style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                        height: 1.5),
+                  ),
+                  Text(
+                    '${t('pushDiagStatus')}: $diag',
+                    style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                        height: 1.5),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Widget _infoRow(IconData icon, String label, VoidCallback onTap,

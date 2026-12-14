@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../config/app_config.dart'; // 头像 URL 归一化（点头像看大图）
 import '../l10n/app_locale.dart';
 import '../services/friend_service.dart';
 import '../services/wide_layout_store.dart';
@@ -8,6 +9,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_avatar.dart';
 import '../widgets/app_dialogs.dart';
 import 'edit_profile_page.dart';
+import 'image_viewer_page.dart'; // 点头像看全屏大图（2026-12-08）
 import 'my_qr_page.dart';
 import '../widgets/transitions.dart';
 
@@ -93,35 +95,45 @@ class _ProfilePageState extends State<ProfilePage> {
                   // 头像 + 昵称
                   Column(
                     children: [
-                      Container(
-                        width: 100,
-                        height: 100,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: avatar.isNotEmpty
-                                ? [context.cs.surface, context.cs.surface]
-                                : [
-                                    AppTheme.primary,
-                                    AppTheme.primary.withValues(alpha: 0.7)
-                                  ],
+                      GestureDetector(
+                        // 点头像看全屏大图（2026-12-08）：本人头像不显示「查看资料」
+                        onTap: avatar.isEmpty
+                            ? null
+                            : () => Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                      builder: (_) => ImageViewerPage(
+                                          url: AppConfig.assetUrl(avatar))),
+                                ),
+                        child: Container(
+                          width: 100,
+                          height: 100,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: avatar.isNotEmpty
+                                  ? [context.cs.surface, context.cs.surface]
+                                  : [
+                                      AppTheme.primary,
+                                      AppTheme.primary.withValues(alpha: 0.7)
+                                    ],
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                  color: AppTheme.primary.withValues(alpha: 0.18),
+                                  blurRadius: 24,
+                                  offset: const Offset(0, 8)),
+                            ],
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                                color: AppTheme.primary.withValues(alpha: 0.18),
-                                blurRadius: 24,
-                                offset: const Offset(0, 8)),
-                          ],
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        alignment: Alignment.center,
-                        child: AppAvatar(
-                          url: avatar,
-                          name: name,
-                          size: 100,
-                          background: AppTheme.primary,
+                          clipBehavior: Clip.antiAlias,
+                          alignment: Alignment.center,
+                          child: AppAvatar(
+                            url: avatar,
+                            name: name,
+                            size: 100,
+                            background: AppTheme.primary,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 16),

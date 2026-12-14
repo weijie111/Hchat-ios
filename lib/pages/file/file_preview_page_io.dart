@@ -172,8 +172,14 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
 
   /// 初始化视频播放器（流式，不整文件进内存）。
   /// raw 代理链接自带 HMAC 签名（免鉴权中间件），无需额外带 Bearer 头。
+  /// 2026-12-08 视频卡顿优化：
+  /// - videoPlayerOptions.mixWithOthers：不抢占其它 App 音频焦点，避免后台音频反复抢占导致卡顿；
+  /// - 服务端已对非 faststart 的 MP4 做 -c copy 重封装（moov 移到头部），边下边播、拖动不卡。
   Future<void> _initVideo() async {
-    final ctl = VideoPlayerController.networkUrl(Uri.parse(_absUrl));
+    final ctl = VideoPlayerController.networkUrl(
+      Uri.parse(_absUrl),
+      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+    );
     _videoController = ctl;
     try {
       await ctl.initialize();
@@ -481,7 +487,17 @@ class _VideoPlayerViewState extends State<_VideoPlayerView> {
                   alignment: Alignment.center,
                   children: [
                     VideoPlayer(c),
-                    if (!c.value.isPlaying)
+                    // 缓冲中转圈（2026-12-08）：区分「卡住」与「正在缓冲」，给用户明确反馈
+                    if (c.value.isBuffering && !c.value.isPlaying)
+                      const Center(
+                        child: SizedBox(
+                          width: 42,
+                          height: 42,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 3, color: Colors.white70),
+                        ),
+                      )
+                    else if (!c.value.isPlaying)
                       Container(
                         width: 64,
                         height: 64,

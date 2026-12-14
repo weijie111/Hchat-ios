@@ -16,8 +16,17 @@ class ImageViewerPage extends StatefulWidget {
   final String url;
   final List<String>? urls;
   final int initialIndex;
-  const ImageViewerPage(
-      {super.key, this.url = '', this.urls, this.initialIndex = 0});
+
+  /// 可选「查看资料」回调（2026-12-08 点头像放大）：
+  /// 点头像看大图时保留进入资料页的入口，传了才在底部显示按钮。
+  final VoidCallback? onProfileTap;
+  const ImageViewerPage({
+    super.key,
+    this.url = '',
+    this.urls,
+    this.initialIndex = 0,
+    this.onProfileTap,
+  });
 
   @override
   State<ImageViewerPage> createState() => _ImageViewerPageState();
@@ -138,42 +147,75 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
                 ),
               ),
             ),
-          // 底部居中「保存到相册」半透明胶囊按钮（微信式）
+          // 底部操作区：左「查看资料」（点头像放大时）/ 右「保存到相册」（微信式）
           SafeArea(
             child: Align(
               alignment: Alignment.bottomCenter,
               child: Padding(
                 padding: const EdgeInsets.only(bottom: 24),
-                child: Material(
-                  color: Colors.white.withValues(alpha: 0.22),
-                  borderRadius: BorderRadius.circular(22),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(22),
-                    onTap: _saving ? null : _save,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 18, vertical: 10),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_saving)
-                            const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Colors.white),
-                            )
-                          else
-                            const Icon(Icons.save_alt,
-                                size: 18, color: Colors.white),
-                          const SizedBox(width: 6),
-                          Text(t('momentsSaveToAlbum'),
-                              style: const TextStyle(
-                                  fontSize: 13, color: Colors.white)),
-                        ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    // 点头像看大图场景：保留进入资料页的入口
+                    if (widget.onProfileTap != null) ...[
+                      Material(
+                        color: Colors.white.withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(22),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(22),
+                          onTap: widget.onProfileTap,
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                                horizontal: 18, vertical: 10),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.person_outline,
+                                    size: 18, color: Colors.white),
+                                SizedBox(width: 6),
+                                Text('查看资料',
+                                    style: TextStyle(
+                                        fontSize: 13, color: Colors.white)),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                    ],
+                    Material(
+                      color: Colors.white.withValues(alpha: 0.22),
+                      borderRadius: BorderRadius.circular(22),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(22),
+                        onTap: _saving ? null : _save,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 18, vertical: 10),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_saving)
+                                const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2, color: Colors.white),
+                                )
+                              else
+                                const Icon(Icons.save_alt,
+                                    size: 18, color: Colors.white),
+                              const SizedBox(width: 6),
+                              Text(t('momentsSaveToAlbum'),
+                                  style: const TextStyle(
+                                      fontSize: 13, color: Colors.white)),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
               ),
             ),

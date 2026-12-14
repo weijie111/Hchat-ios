@@ -16,6 +16,7 @@ import '../widgets/v2_kit.dart';
 import '../widgets/v2_seal_badge.dart';
 import '../widgets/v2_settings.dart'; // V2SetCard / V2SetSwitch / context.setXxx
 import '../widgets/v2_tags.dart'; // CertBadge（客服认证勾公共判定）
+import 'image_viewer_page.dart'; // 点头像看全屏大图（2026-12-08）
 import 'media_filter_page.dart';
 import 'moments_page.dart';
 import 'mutual_groups_page.dart';
@@ -708,16 +709,27 @@ class _FriendDetailPageState extends State<FriendDetailPage> {
                 // （2026-09-20 动效规范 2：列表头像圆 → 资料页大头像圆，位置连续）
                 Hero(
                   tag: 'hero-contact-avatar-${widget.friend['id'] ?? ''}',
-                  child: Container(
-                    width: _kAvatarD * s,
-                    height: _kAvatarD * s,
-                    padding: EdgeInsets.all(_kAvatarRing * s),
-                    decoration: const BoxDecoration(
-                        shape: BoxShape.circle, color: Colors.white),
-                    child: AppAvatar(
-                      url: _avatarUrl,
-                      name: _name,
-                      size: (_kAvatarD - _kAvatarRing * 2) * s,
+                  // 点头像看全屏大图（2026-12-08）：本页已是资料页，无需「查看资料」入口
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _avatarUrl.isEmpty
+                        ? null
+                        : () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                  builder: (_) =>
+                                      ImageViewerPage(url: _avatarUrl)),
+                            ),
+                    child: Container(
+                      width: _kAvatarD * s,
+                      height: _kAvatarD * s,
+                      padding: EdgeInsets.all(_kAvatarRing * s),
+                      decoration: const BoxDecoration(
+                          shape: BoxShape.circle, color: Colors.white),
+                      child: AppAvatar(
+                        url: _avatarUrl,
+                        name: _name,
+                        size: (_kAvatarD - _kAvatarRing * 2) * s,
+                      ),
                     ),
                   ),
                 ),

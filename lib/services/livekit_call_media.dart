@@ -76,11 +76,24 @@ class LiveKitCallMedia implements CallMedia {
       // 4. 本地媒体：麦克风必开（通话底线），摄像头按通话类型；
       //    摄像头失败不放弃通话（降级纯语音 + 仅接收对方画面）
       _local = room.localParticipant;
-      try {
-        await _local!.setMicrophoneEnabled(true);
-      } catch (e) {
+      // 麦克风是通话底线。Android 上 WebRTC 首次采集偶发瞬时失败
+      // （音频焦点切换/设备被占用/权限刚授予尚未生效），重试 2 次再判失败，
+      // 避免一进来就把整个通话挂掉（用户表现为「打不通」）。
+      bool micOk = false;
+      Object? lastErr;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try {
+          await _local!.setMicrophoneEnabled(true);
+          micOk = true;
+          break;
+        } catch (e) {
+          lastErr = e;
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
+      }
+      if (!micOk) {
         await _teardown();
-        return '麦克风开启失败: $e';
+        return '麦克风开启失败: $lastErr';
       }
       if (isVideo) {
         try {

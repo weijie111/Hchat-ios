@@ -410,6 +410,8 @@ const Map<String, String> jaDict = {
   'convSetHistoryCleared': 'チャット履歴を削除しました',
   'callPermCamTitle': 'カメラを起動できません',
   'callPermCamMsg': 'カメラの権限が拒否されています。設定で許可してから再度おかけください。',
+  'callPermMicTitle': 'マイクを使用できません',
+  'callPermMicMsg': 'マイクの権限が拒否されています。設定で許可してから再度おかけください。',
   'clearHistoryTitle': 'チャット履歴を削除',
   'clearSheetTitleFmt': '{name} とのチャット履歴を消去しますか？',
   'clearSheetSub': 'この操作は取り消せません',
@@ -1124,6 +1126,7 @@ const Map<String, String> jaDict = {
   'webViewHintCleartext':
       'Androidでは平文HTTPが許可されていますが、ブロックされました。URLのプロトコルを確認してください。',
   'webViewHintDefault': 'ページの読み込みに失敗しました。ブラウザで開いてみてください。',
+  'webViewHintDns': 'このURLのドメインを解決できません。サイトが無効か、ネットワークのDNSに問題がある可能性があります。ネットワークを確認するか、管理者にURLの正しさを確認してください。',
   'webViewHintOrb':
       'このページタイプはブラウザのセキュリティポリシーでブロックされました（サーバーがContent-TypeをHTMLとして返していないことが原因のことが多いです）。ブラウザで開いてみてください。',
   'webViewLoadFailed': '読み込みに失敗しました',
