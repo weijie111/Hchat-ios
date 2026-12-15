@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import AVFAudio
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -7,6 +8,23 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // 音视频通话音频会话预配置（2026-12-15 iOS 通话「一接就断」根因兜底）：
+    // 本 App 的语音消息（flutter_sound）与提示铃声（audioplayers）会各自把
+    // AVAudioSession 切成 playback/soloAmbient；LiveKit 通话需要 playAndRecord。
+    // 启动时预设通信类别（playAndRecord + 蓝牙/AirPlay + 扬声器），
+    // 让 LiveKit 接管后能稳定采集麦克风，避免残留 playback 会话导致麦克风
+    // 开启失败（native 报 -4100）而一接就断。
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(
+        .playAndRecord,
+        mode: .videoChat,
+        options: [.allowBluetooth, .allowAirPlay, .defaultToSpeaker]
+      )
+      try session.setActive(false, options: [])
+    } catch {
+      // 预配置失败不阻断启动，LiveKit 自动模式仍会在通话时自行配置
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 

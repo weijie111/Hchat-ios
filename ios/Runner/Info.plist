@@ -83,9 +83,11 @@
 		<key>UIApplicationSupportsIndirectInputEvents</key>
 		<true/>
 		<!-- 极光推送必需：允许 App 退后台后仍接收 APNs 长连接唤醒 -->
+		<!-- audio：LiveKit 音视频通话切后台时保持通话不断（官方硬性要求） -->
 		<key>UIBackgroundModes</key>
 		<array>
 			<string>remote-notification</string>
+			<string>audio</string>
 		</array>
 		<key>UILaunchStoryboardName</key>
 		<string>LaunchScreen</string>

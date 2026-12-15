@@ -76,6 +76,26 @@ class LiveKitCallMedia implements CallMedia {
       // 4. 本地媒体：麦克风必开（通话底线），摄像头按通话类型；
       //    摄像头失败不放弃通话（降级纯语音 + 仅接收对方画面）
       _local = room.localParticipant;
+
+      // 4.5 iOS 音频会话兜底（2026-12-15 通话「一接就断」根因）：
+      //     本 App 的语音消息播放（flutter_sound）与来电/提示铃声（audioplayers）
+      //     会直接操作 AVAudioSession，把它们残留成 playback（只播不录）或
+      //     soloAmbient 类别。iOS 的 AVAudioSession 是进程级全局单例，LiveKit
+      //     虽在自动模式下也会配置会话，但若此刻被其它音频库占用，麦克风采集
+      //     引擎启动时配置 playAndRecord 会失败（native 报 -4100
+      //     FailedToConfigureAudioSession），表现为「来电响了、一接就断」。
+      //     这里在开麦克风前显式把会话切回通信模式（playAndRecord + 蓝牙/AirPlay），
+      //     覆盖残留的 playback 类别，确保 LiveKit 能正常采集。
+      if (!kIsWeb) {
+        try {
+          await AudioManager.instance.setAudioSessionOptions(
+            const AudioSessionOptions.communication(),
+          );
+        } catch (_) {
+          // 配置失败不阻断：仍走下面的麦克风重试，交给 LiveKit 自动模式兜底
+        }
+      }
+
       // 麦克风是通话底线。Android 上 WebRTC 首次采集偶发瞬时失败
       // （音频焦点切换/设备被占用/权限刚授予尚未生效），重试 2 次再判失败，
       // 避免一进来就把整个通话挂掉（用户表现为「打不通」）。
@@ -181,6 +201,15 @@ class LiveKitCallMedia implements CallMedia {
       await _room?.disconnect();
     } catch (_) {}
     _room = null;
+    // 通话结束：恢复 LiveKit 自动音频会话管理（join 时曾显式切到通信模式），
+    // 避免残留 manual 模式影响下一次通话或语音消息播放/录音。
+    if (!kIsWeb) {
+      try {
+        await AudioManager.instance.setAudioSessionManagementMode(
+          AudioSessionManagementMode.automatic,
+        );
+      } catch (_) {}
+    }
   }
 
   @override
