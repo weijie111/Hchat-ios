@@ -184,6 +184,8 @@ class _VoiceCallPageState extends State<VoiceCallPage> {
     CallService.instance.mediaSignalHandler = null;
     _media?.leave();
     SoundService.instance.stopRingback(); // 兜底：离开页面确保回铃停止
+    // 兜底清理（2026-12-16）：页面异常关闭时清掉残留通话状态，防下次来电误拒
+    CallService.instance.forceCleanup(widget.convId);
     super.dispose();
   }
 
