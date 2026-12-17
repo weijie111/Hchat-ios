@@ -58,7 +58,9 @@ class WebRtcCallMedia implements CallMedia {
   final ValueNotifier<MediaStream?> localStreamNotifier = ValueNotifier(null);
 
   String _myId = '';
+  bool _closed = false;
   bool _video = false;
+  bool receiveVideo = false;
   bool _joined = false;
 
   @override
@@ -71,14 +73,16 @@ class WebRtcCallMedia implements CallMedia {
     required bool isVideo,
     Map<String, dynamic>? trtcSig,
   }) async {
+    if (_closed) return '通话已结束';
     _myId = myId;
-    _video = isVideo;
+    _video = isVideo || receiveVideo;
     try {
       _local = await navigator.mediaDevices.getUserMedia({
         'audio': true,
         'video': isVideo ? {'facingMode': 'user'} : false,
       });
     } catch (e) {
+      if (_closed) return '通话已结束';
       // 采集整体失败（视频+音频一起请求时拒绝任一都会整体拒绝）→ 拆开降级：
       // 只采音频保住通话（仅接收对方画面 + 头像占位），音频也失败才真正报错
       debugPrint('[webrtc] getUserMedia 失败，降级纯音频: $e');
@@ -95,6 +99,11 @@ class WebRtcCallMedia implements CallMedia {
     debugPrint(
         '[webrtc] join myId=$myId video=$isVideo '
         'localTracks=${_local?.getTracks().length}');
+    if (_closed) {
+      await _local?.dispose();
+      _local = null;
+      return '通话已结束';
+    }
     localStreamNotifier.value = _local;
     _joined = true;
     // 重放媒体就绪前缓存的信令（join → 发 offer；sdp/ice → 正常协商）
@@ -110,6 +119,8 @@ class WebRtcCallMedia implements CallMedia {
 
   @override
   Future<void> leave() async {
+    if (_closed) return;
+    _closed = true;
     _joined = false;
     debugPrint('[webrtc] leave');
     final pcsToClose = Map<String, RTCPeerConnection>.of(_pcs);
@@ -121,10 +132,11 @@ class WebRtcCallMedia implements CallMedia {
     _earlySigs.clear();
     _remotes.clear();
     _remoteReady.clear();
-    for (final hr in _headlessRenderers.values) {
+    final renderers = _headlessRenderers.values.toList();
+    _headlessRenderers.clear();
+    for (final hr in renderers) {
       try { await hr.dispose(); } catch (_) {}
     }
-    _headlessRenderers.clear();
     _local = null;
     WebRtcWebAudio.detachAll();
     // 释放顺序铁律（2026-09-21 视频通话挂断闪退修复）：必须先把流与渲染器的
@@ -202,7 +214,13 @@ class WebRtcCallMedia implements CallMedia {
   }
 
   void _dispatchSig(Map<String, dynamic> sig) {
-    switch (sig['action']?.toString()) {
+    // join 前可能还没有本机 ID，缓存重放和实时分发在这里统一核对。
+    final action = sig['action']?.toString();
+    if (action == 'sdp' || action == 'ice') {
+      final to = sig['to']?.toString() ?? '';
+      if (to.isNotEmpty && to != _myId) return;
+    }
+    switch (action) {
       case 'sdp':
         _onSdp(sig);
         break;
@@ -256,12 +274,18 @@ class WebRtcCallMedia implements CallMedia {
   // ============================ 内部 ============================
 
   Future<RTCPeerConnection> _ensurePc(String peerId) async {
+    if (_closed) throw StateError('通话已结束');
     final existing = _pcs[peerId];
     if (existing != null) return existing;
     final pc = await createPeerConnection({
       'iceServers': iceServers,
       'sdpSemantics': 'unified-plan',
     });
+    // 创建期间可能已挂断，leave 的快照里没有这个连接。
+    if (_closed) {
+      await pc.close();
+      throw StateError('通话已结束');
+    }
     _pcs[peerId] = pc;
     _remoteReady[peerId] = false; // 远端描述尚未 set，早期 ICE 候选需缓存
     // 本地轨道加入连接
@@ -272,6 +296,7 @@ class WebRtcCallMedia implements CallMedia {
       }
     }
     pc.onTrack = (event) {
+      if (_closed || !identical(_pcs[peerId], pc)) return;
       // 原生也要留日志：2026-09-21 排查 PC→App 视频「无画面无声」需 logcat 取证
       debugPrint(
           '[webrtc] ontrack peer=$peerId kind=${event.track.kind} '
@@ -328,6 +353,7 @@ class WebRtcCallMedia implements CallMedia {
     };
     // 连接失败兜底：视为对方离开（网络崩溃等极端情况）
     pc.onConnectionState = (state) {
+      if (_closed || !identical(_pcs[peerId], pc)) return;
       // 全状态留日志：协商/ICE 卡在哪一步，logcat 一眼可见
       debugPrint('[webrtc] pc[$peerId] connectionState=$state');
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {

@@ -1,22 +1,10 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'web_media_permissions.dart';
 
-/// 音视频通话的运行时权限申请。
-///
-/// 背景：腾讯云 TRTC Flutter 插件**不会**自动申请麦克风/摄像头权限
-/// （插件 android 目录下既没有 AndroidManifest，也没有任何 requestPermissions 代码）。
-/// 而 im-app 的 android/app/src/main/AndroidManifest.xml 原本一条权限声明都没有，
-/// 导致安卓端进房后设备打不开、双方都听不到声音，界面却显示「通话中」。
-///
-/// 使用：在真实进房（TRTC 已启用）前调用，未授权时提前给出提示。
-///
-/// 关于「永久拒绝」：OPPO/vivo（ColorOS/OriginOS）等 ROM 上，用户拒绝一次
-/// 或系统「隐私权限管控」自动拒绝后，权限会被标记为 permanentlyDenied；
-/// 此时再调 request() 系统**不会弹窗、静默返回 denied**，永远拿不到权限，
-/// 唯一出路是引导用户去系统设置页手动开启。所以本类会显式识别该状态并
-/// 通过返回字段暴露给调用方，由调用方弹出「去设置开启」的引导。
+/// 拨号、接听时逐项申请，媒体启动前只复核，避免重复弹窗。
 class CallPermissions {
   const CallPermissions._();
 
@@ -31,7 +19,10 @@ class CallPermissions {
 
   /// 视频通话：麦克风 + 摄像头（全部授予才返回 true）
   static Future<bool> ensureForVideo() async {
-    if (kIsWeb) return true;
+    if (kIsWeb) {
+      final r = await WebMediaPermissions.micCam();
+      return r.mic && r.cam;
+    }
     final r = await _request([Permission.microphone, Permission.camera]);
     return r;
   }
@@ -49,7 +40,9 @@ class CallPermissions {
           mic: w.mic, cam: w.cam, micPermanent: false, camPermanent: false);
     }
     final mic = await _requestOne(Permission.microphone);
-    final cam = await _requestOne(Permission.camera);
+    final cam = mic.granted
+        ? await _requestOne(Permission.camera)
+        : const _One(granted: false, permanent: false);
     return CallPermResult(
       mic: mic.granted,
       cam: cam.granted,
@@ -60,41 +53,54 @@ class CallPermissions {
 
   static bool _ok(PermissionStatus s) => s.isGranted || s.isLimited;
 
-  /// 单权限申请结果。
-  static Future<_One> _requestOne(Permission p) async {
+  static const _rom = MethodChannel('im_app/rom');
+  static Future<_One> _requestOne(Permission p, {bool request = true}) async {
     try {
-      final before = await p.status;
-      if (_ok(before)) return _One(granted: true, permanent: false);
-      // 永久拒绝（或受限）时，request() 在多数 ROM 上不会弹窗、静默失败，
-      // 直接标记为永久拒绝，交给调用方引导去设置，避免「每次点都失败」的死循环。
-      if (before.isPermanentlyDenied || before.isRestricted) {
-        return _One(granted: false, permanent: true);
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          final result = await _rom.invokeMethod<String>(
+              request ? 'requestCallPermission' : 'checkCallPermission',
+              p == Permission.microphone ? 'mic' : 'cam');
+          return _One(
+              granted: result == 'granted', permanent: result == 'blocked');
+        } on MissingPluginException {
+          // 兼容旧原生壳。
+        }
       }
-      final after = await p.request();
-      if (_ok(after)) return _One(granted: true, permanent: false);
-      if (after.isPermanentlyDenied) {
-        return _One(granted: false, permanent: true);
+      var status = await p.status;
+      if (request &&
+          !_ok(status) &&
+          !status.isRestricted &&
+          !status.isPermanentlyDenied) {
+        status = await p.request();
       }
-      return _One(granted: false, permanent: false);
+      return _One(
+          granted: _ok(status),
+          permanent: status.isPermanentlyDenied || status.isRestricted);
     } catch (_) {
-      // 插件异常时降级放行，由 TRTC/WebRTC 引擎自己报错
-      return _One(granted: true, permanent: false);
+      return const _One(granted: false, permanent: false);
     }
   }
 
-  /// 申请权限，全部授予才返回 true（仅原生路径；H5 见 WebMediaPermissions）。
+  static Future<CallPermResult> checkMedia(bool video) async {
+    if (kIsWeb)
+      return CallPermResult(
+          mic: true, cam: video, micPermanent: false, camPermanent: false);
+    final mic = await _requestOne(Permission.microphone, request: false);
+    final cam =
+        video && (await _requestOne(Permission.camera, request: false)).granted;
+    return CallPermResult(
+        mic: mic.granted,
+        cam: cam,
+        micPermanent: mic.permanent,
+        camPermanent: false);
+  }
+
   static Future<bool> _request(List<Permission> perms) async {
-    if (kIsWeb) return true;
-    try {
-      for (final p in perms) {
-        final one = await _requestOne(p);
-        if (!one.granted) return false;
-      }
-      return true;
-    } catch (_) {
-      // 插件在未支持的平台上会抛异常，降级放行由 TRTC 自己报错
-      return true;
+    for (final p in perms) {
+      if (!(await _requestOne(p)).granted) return false;
     }
+    return true;
   }
 
   /// 麦克风是否处于「永久拒绝」状态（需引导去设置）。
@@ -123,8 +129,13 @@ class CallPermissions {
   static Future<void> openSettings() async {
     if (kIsWeb) return;
     try {
-      await openAppSettings();
+      if (await openAppSettings()) return;
     } catch (_) {}
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        await _rom.invokeMethod('openAppDetails');
+      } catch (_) {}
+    }
   }
 }
 

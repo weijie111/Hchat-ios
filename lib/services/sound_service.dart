@@ -49,6 +49,7 @@ class SoundService {
   final AudioPlayer _preview = AudioPlayer(); // 设置页试听（独立，不影响正式播放）
   AudioPlayer? _hangup; // 挂断音（一次性，播完即弃）
   AudioPlayer? _connected; // 接通音（一次性）
+  int _ringEpoch = 0, _backEpoch = 0;
   AudioPlayer? _ring; // 来电铃声（循环）
   AudioPlayer? _ringback; // 主叫回铃音（循环）
   Timer? _ringVibrateTimer; // 来电循环震动（配合铃声；stopRing 时取消）
@@ -132,17 +133,23 @@ class SoundService {
   /// 「振动」开关开启时随铃声循环震动（700ms 一轮，来电页在前台所以
   /// HapticFeedback 有效；接听/拒绝/挂断走 stopRing 一并取消）。
   Future<void> startRing({required bool video}) async {
+    final stopped = stopRing();
+    final epoch = _ringEpoch;
     try {
-      await stopRing();
-      _ring = AudioPlayer()..setReleaseMode(ReleaseMode.loop);
-      await _ring!.play(AssetSource('sounds/ring.mp3'));
+      await stopped;
+      if (epoch != _ringEpoch) return;
+      final player = _ring = AudioPlayer();
+      await player.setReleaseMode(ReleaseMode.loop);
+      if (epoch != _ringEpoch) return;
+      await player.play(AssetSource('sounds/ring.mp3'));
     } catch (_) {}
+    if (epoch != _ringEpoch) return;
     if (AppSettings.instance.notifyPref('vibrate', true)) {
       try {
         HapticFeedback.heavyImpact(); // 立刻震一下，不等第一轮定时
       } catch (_) {}
-      _ringVibrateTimer = Timer.periodic(const Duration(milliseconds: 700),
-          (_) {
+      _ringVibrateTimer =
+          Timer.periodic(const Duration(milliseconds: 700), (_) {
         try {
           HapticFeedback.heavyImpact();
         } catch (_) {}
@@ -152,34 +159,43 @@ class SoundService {
 
   /// 停止来电铃声（接听 / 拒绝 / 挂断时调用；同时取消来电震动循环）
   Future<void> stopRing() async {
+    _ringEpoch++;
+    final player = _ring;
+    _ring = null;
     _ringVibrateTimer?.cancel();
     _ringVibrateTimer = null;
     try {
-      await _ring?.stop();
-      await _ring?.dispose();
-      _ring = null;
-    } catch (_) {
-      _ring = null;
-    }
+      await player?.stop();
+    } catch (_) {}
+    try {
+      await player?.dispose();
+    } catch (_) {}
   }
 
   /// 主叫回铃音（拨出后等待对方接听，嘟嘟声循环；独立 player 与来电铃声互不影响）
   Future<void> startRingback() async {
+    final stopped = stopRingback();
+    final epoch = _backEpoch;
     try {
-      await stopRingback();
-      _ringback = AudioPlayer()..setReleaseMode(ReleaseMode.loop);
-      await _ringback!.play(AssetSource('sounds/ringback.mp3'));
+      await stopped;
+      if (epoch != _backEpoch) return;
+      final player = _ringback = AudioPlayer();
+      await player.setReleaseMode(ReleaseMode.loop);
+      if (epoch != _backEpoch) return;
+      await player.play(AssetSource('sounds/ringback.mp3'));
     } catch (_) {}
   }
 
   /// 停止主叫回铃音（接通 / 结束 / 挂断 / 离开通话页时调用）
   Future<void> stopRingback() async {
+    _backEpoch++;
+    final player = _ringback;
+    _ringback = null;
     try {
-      await _ringback?.stop();
-      await _ringback?.dispose();
-      _ringback = null;
-    } catch (_) {
-      _ringback = null;
-    }
+      await player?.stop();
+    } catch (_) {}
+    try {
+      await player?.dispose();
+    } catch (_) {}
   }
 }

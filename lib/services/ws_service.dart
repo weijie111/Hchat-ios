@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../app_navigator.dart';
@@ -189,10 +190,8 @@ class WsService {
 
   /// WS 地址解析：相对路径（H5 场景，如 /ws）→ 拼当前页面 origin 转 ws/wss
   String _resolveWsUrl(String wsBase, String token) {
-    // deviceType：H5=3(web) / native=1(android)——用于在线状态多端登记
     final base = Uri.base;
-    final deviceType =
-        (base.scheme == 'http' || base.scheme == 'https') ? 3 : 1;
+    final deviceType = kIsWeb ? 3 : (defaultTargetPlatform == TargetPlatform.iOS ? 2 : 1);
     // deviceId：设备身份（UUID 持久化于 ApiClient），服务端据此登记设备级在线
     final dev = _deviceId == null || _deviceId!.isEmpty
         ? ''

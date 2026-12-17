@@ -15,6 +15,7 @@ import 'pages/incoming_call_page.dart';
 import 'pages/login_page.dart';
 import 'services/api_client.dart';
 import 'services/auth_service.dart';
+import 'services/call_service.dart';
 import 'services/conversation_service.dart';
 import 'services/keep_alive_service.dart';
 import 'services/local_notify_service.dart';
@@ -53,6 +54,7 @@ Future<void> main() async {
       return;
     }
     _lastKickedNav = now;
+    unawaited(CallService.instance.resetSession());
     appNavigatorKey.currentState?.pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const LoginPage()),
       (route) => false,

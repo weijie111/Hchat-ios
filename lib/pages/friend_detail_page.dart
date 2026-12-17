@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import '../l10n/app_locale.dart';
 import '../config/app_config.dart';
 // ApiException 定义于 conversation_service.dart，无需额外 import
-import '../services/call_service.dart';
 import '../services/conversation_service.dart';
 import '../services/friend_service.dart';
 import '../theme/app_theme.dart'; // AppTheme.primary / ctx.cs
@@ -24,8 +23,7 @@ import '../widgets/app_dialogs.dart';
 import 'chat_page.dart';
 import 'forward_picker_page.dart';
 import 'search_page.dart';
-import 'video_call_page.dart';
-import 'voice_call_page.dart';
+import 'call_navigation.dart';
 
 // ============================================================================
 // 好友资料页（V2 像素级复刻）
@@ -259,36 +257,12 @@ class _FriendDetailPageState extends State<FriendDetailPage> {
     }
   }
 
-  /// 语音/视频通话（沿用会话设置页的既有流程：先拿到会话 id 再进通话页）
-  ///
-  /// 2026-09-17 修复：通话页（VoiceCallPage/VideoCallPage）自身**不发邀请**，
-  /// 只监听 CallService 事件等对方接听——邀请必须由 [CallService.startCall]
-  /// 在进页前发出。旧实现直接推通话页没调 startCall → 邀请根本没发出去，
-  /// 本地永远「等待对方接听」、对方收不到任何弹窗。现对齐会话设置页口径：
-  /// 忙线检查 → startCall 发邀请 → 再进通话页。
   Future<void> _call(bool video) async {
-    final t = AppLocalizations.of(context).t;
     try {
-      if (CallService.instance.state.value != null) {
-        AppDialogs.toast(context, t('convSetCallBusy'));
-        return;
-      }
       final convId = await _ensureConv();
       if (!mounted) return;
-      await CallService.instance.startCall(
-        convId: convId,
-        callType: video ? 'video' : 'voice',
-        peerName: _name,
-        peerAvatar: _avatarUrl,
-      );
-      if (!mounted) return;
-      Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => video
-            ? VideoCallPage(
-                peerName: _name, peerAvatar: _avatarUrl, convId: convId)
-            : VoiceCallPage(
-                peerName: _name, peerAvatar: _avatarUrl, convId: convId),
-      ));
+      await dialCall(context,convId:convId,type:video?'video':'voice',
+          name:_name,avatar:_avatarUrl);
     } catch (e) {
       if (mounted) {
         AppDialogs.toast(

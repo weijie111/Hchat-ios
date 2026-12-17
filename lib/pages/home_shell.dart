@@ -98,6 +98,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     // 回到前台：先确保 WS 长连接健康（切后台期间可能被系统回收 / 网络断开），
     // 死连接会在 _scheduleReconnect 里被重建；再兜底刷新余额与好友申请数。
     GlobalWs.instance.reconnectIfNeeded();
+    CallService.instance.refreshCurrent();
     unawaited(WalletStore.instance.refresh());
     FriendReqStore.instance.refresh();
     // 【修 R-20】切后台期间 WS 可能已死、事件通道可能丢事件：

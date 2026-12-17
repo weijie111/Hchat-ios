@@ -49,7 +49,9 @@ post_install do |installer|
     # 后续新增权限（如通知）需在此追加对应 PERMISSION_XXX=1。
     if target.name == 'permission_handler_apple'
       target.build_configurations.each do |config|
-        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= [
+        defs = Array(config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'])
+        defs.reject! { |d| d.to_s.match?(/\APERMISSION_(MICROPHONE|CAMERA)=/) }
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] = defs | [
           '$(inherited)',
           'PERMISSION_LOCATION=1',   # 位置选点页（HTML5 geolocation）
           'PERMISSION_MICROPHONE=1', # 语音消息 / 音视频通话

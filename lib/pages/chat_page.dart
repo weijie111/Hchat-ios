@@ -20,7 +20,6 @@ import 'package:wechat_assets_picker/wechat_assets_picker.dart'; // 聊天相册
 import '../l10n/app_locale.dart';
 import '../config/app_config.dart';
 import '../services/api_client.dart';
-import '../services/call_service.dart';
 import '../services/conversation_service.dart';
 import '../services/feature_flags.dart';
 import '../services/friend_service.dart'; // 单聊对方客服勾：/user/:id 取 role
@@ -62,7 +61,6 @@ import 'channel_profile_page.dart';
 import 'friend_detail_page.dart';
 import 'file/file_preview_page.dart';
 import 'forward_picker_page.dart';
-import 'group_call_page.dart';
 import 'group_join_confirm_page.dart'; // 群/频道名片：preview 二次确认页
 import 'merge_forward_detail_page.dart';
 import 'group_member_picker_page.dart';
@@ -72,8 +70,7 @@ import 'red_packet_detail_page.dart';
 import 'red_packet_page.dart';
 import 'transfer_page.dart';
 import 'user_qr_profile_page.dart';
-import 'video_call_page.dart';
-import 'voice_call_page.dart';
+import 'call_navigation.dart';
 import '../widgets/pay_pwd_input_sheet.dart';
 
 /// 消息本地状态
@@ -3142,101 +3139,8 @@ class _ChatPageState extends State<ChatPage> {
     if (mounted && isGroup) unawaited(_loadPins());
   }
 
-  /// 需求11：发起语音/视频通话
-  /// 群聊 → startGroupCall（全员邀请，GroupCallPage 宫格）；单聊 → startCall
-  /// 先发 invite 信令，再打开通话页（页面会等对方 accept 才进房）
-  Future<void> _openCall(String type) async {
-    if (CallService.instance.state.value != null) {
-      AppDialogs.toast(context, _t('chatCallInProgress'));
-      return;
-    }
-    // 拨打前先申请权限（2026-09-19 iOS 修复）：TRTC 插件不主动弹权限，
-    // 原先进房才申请——iOS 首次弹窗被拒（永久拒绝后系统不再弹）时摄像头
-    // 静默失败 = 自己没画面。提前到拨号动作时申请，被永久拒绝则引导去设置。
-    if (type == 'video') {
-      final perms = await CallPermissions.ensureForVideoSplit();
-      if (!perms.mic) {
-        if (!mounted) return;
-        // 麦克风是通话底线。永久拒绝（OPPO/vivo 常见：拒绝一次或系统
-        // 隐私管控后 request 不再弹窗）时引导去设置，否则仅提示。
-        if (perms.micPermanent && !kIsWeb) {
-          final go = await AppDialogs.confirm(
-            context,
-            title: _t('callPermMicTitle'),
-            message: _t('callPermMicMsg'),
-            confirmText: _t('scanCamOpenSettings'),
-          );
-          if (go == true) await CallPermissions.openSettings();
-          return;
-        }
-        AppDialogs.toast(context, _t('videoCallNeedPermissions'));
-        return;
-      }
-      if (!perms.cam) {
-        if (!kIsWeb) {
-          if (perms.camPermanent && mounted) {
-            final go = await AppDialogs.confirm(
-              context,
-              title: _t('callPermCamTitle'),
-              message: _t('callPermCamMsg'),
-              confirmText: _t('scanCamOpenSettings'),
-            );
-            if (go == true) await CallPermissions.openSettings();
-          }
-        }
-        if (mounted) {
-          AppDialogs.toast(context, _t('videoCallCamFallback'));
-        }
-      }
-    } else {
-      final ok = await CallPermissions.ensureForVoice();
-      if (!ok) {
-        if (!mounted) return;
-        // 语音通话麦克风永久拒绝时引导去设置
-        if (await CallPermissions.micPermanentlyDenied() && !kIsWeb) {
-          final go = await AppDialogs.confirm(
-            context,
-            title: _t('callPermMicTitle'),
-            message: _t('callPermMicMsg'),
-            confirmText: _t('scanCamOpenSettings'),
-          );
-          if (go == true) await CallPermissions.openSettings();
-          return;
-        }
-        AppDialogs.toast(context, _t('videoCallNeedPermissions'));
-        return;
-      }
-    }
-    if (isGroup) {
-      await CallService.instance.startGroupCall(
-        convId: widget.conv.id,
-        callType: type,
-        groupName: widget.conv.conversationName,
-        groupAvatar: widget.conv.avatarUrl,
-      );
-      if (!mounted) return;
-      Navigator.of(context)
-          .push(MaterialPageRoute(builder: (_) => const GroupCallPage()));
-      return;
-    }
-    await CallService.instance.startCall(
-      convId: widget.conv.id,
-      callType: type,
-      peerName: widget.conv.conversationName,
-      peerAvatar: widget.conv.avatarUrl,
-    );
-    if (!mounted) return;
-    Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => type == 'video'
-            ? VideoCallPage(
-                peerName: widget.conv.conversationName,
-                peerAvatar: widget.conv.avatarUrl,
-                convId: widget.conv.id)
-            : VoiceCallPage(
-                peerName: widget.conv.conversationName,
-                peerAvatar: widget.conv.avatarUrl,
-                convId: widget.conv.id)));
-  }
+  Future<void> _openCall(String type) => dialCall(context,convId:widget.conv.id,
+      type:type,name:widget.conv.conversationName,avatar:widget.conv.avatarUrl,group:isGroup);
 
   /// 点击通话气泡：invite 重新进入通话；已定型的通话记录（hangup/reject 等）  /// 点击**直接重拨对应类型**——视频记录→视频通话、语音记录→语音通话
   ///（2026-09-21 需求，对齐微信通话记录可回拨的交互）。

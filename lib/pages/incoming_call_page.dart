@@ -1,14 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../app_navigator.dart';
+import '../utils/call_permissions.dart';
 import '../l10n/app_locale.dart';
 import '../services/call_service.dart';
 import '../services/sound_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_avatar.dart';
-import 'group_call_page.dart';
-import 'video_call_page.dart';
-import 'voice_call_page.dart';
+import 'call_navigation.dart';
 
 /// 全局来电覆盖层：挂在 MaterialApp.builder 上，
 /// 收到 invite 信令时在任意页面之上弹出全屏来电界面。
@@ -31,7 +30,7 @@ class CallOverlay extends StatelessWidget {
             if (child != null) child!,
             if (showIncoming)
               IncomingCallPage(
-                key: ValueKey('incoming-${s.convId}'),
+                key: ObjectKey(s.session),
                 state: s,
               ),
           ],
@@ -54,6 +53,8 @@ class _IncomingCallPageState extends State<IncomingCallPage>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulse;
   bool _handling = false;
+  bool _needMic = false;
+  bool _failed = false;
 
   @override
   void initState() {
@@ -69,45 +70,58 @@ class _IncomingCallPageState extends State<IncomingCallPage>
   @override
   void dispose() {
     _pulse.dispose();
-    SoundService.instance.stopRing();
+    final next = CallService.instance.state.value;
+    if (next == null ||
+        next.phase != CallPhase.incoming ||
+        next.session == widget.state.session) {
+      SoundService.instance.stopRing();
+    }
     super.dispose();
   }
 
-  /// 接听：发 accept 信令 → 打开通话页（此时已进入 connected，页面会直接进房）
-  /// 群通话 → GroupCallPage；单聊 → Video/VoiceCallPage
   Future<void> _accept() async {
     if (_handling) return;
+    final call = widget.state;
+    final service = CallService.instance;
     setState(() => _handling = true);
-    await SoundService.instance.stopRing();
-    final callType = widget.state.callType;
-    final isGroup = widget.state.isGroup;
-    await CallService.instance.accept();
-    if (isGroup) {
-      appNavigatorKey.currentState?.push(MaterialPageRoute(
-        builder: (_) => const GroupCallPage(),
-      ));
-      return;
+    try {
+      await SoundService.instance.stopRing();
+      if (!mounted || service.state.value != call) return;
+      final mic = call.callType == 'video'
+          ? (await CallPermissions.ensureForVideoSplit()).mic
+          : await CallPermissions.ensureForVoice();
+      if (!mounted || service.state.value != call) return;
+      _needMic = !mic;
+      if (!mic) return;
+      final cfg = await service.ensureConfig();
+      if (!mounted || service.state.value != call) return;
+      final nav = appNavigatorKey.currentState;
+      if (nav == null ||
+          !(cfg.livekitUsable || cfg.webrtcUsable || cfg.trtcUsable) ||
+          !await service.accept(call)) {
+        _failed = true;
+        return;
+      }
+      if (!service.isCurrent(call.session)) return;
+      if (!nav.mounted) {
+        await service.hangup();
+        return;
+      }
+      showCall(nav, call);
+    } finally {
+      if (mounted && service.state.value == call) {
+        setState(() => _handling = false);
+        SoundService.instance.startRing(video: call.callType == 'video');
+      }
     }
-    final convId = widget.state.convId;
-    final peerName = widget.state.peerName;
-    appNavigatorKey.currentState?.push(MaterialPageRoute(
-      builder: (_) => callType == 'video'
-          ? VideoCallPage(
-              peerName: peerName,
-              peerAvatar: widget.state.peerAvatar,
-              convId: convId)
-          : VoiceCallPage(
-              peerName: peerName,
-              peerAvatar: widget.state.peerAvatar,
-              convId: convId),
-    ));
   }
 
   Future<void> _reject() async {
     if (_handling) return;
     setState(() => _handling = true);
+    final call = widget.state;
     await SoundService.instance.stopRing();
-    await CallService.instance.reject();
+    await CallService.instance.reject(call);
   }
 
   @override
@@ -158,6 +172,13 @@ class _IncomingCallPageState extends State<IncomingCallPage>
                   style: TextStyle(
                       color: Colors.white.withValues(alpha: 0.65),
                       fontSize: 14)),
+              if (_needMic)
+                TextButton(
+                    onPressed: CallPermissions.openSettings,
+                    child: Text(
+                        "${t('callPermMicTitle')} · ${t('scanCamOpenSettings')}")),
+              if (_failed && !_needMic)
+                const Text('连接失败，请重试', style: TextStyle(color: Colors.white)),
               const Spacer(),
               Padding(
                 padding: const EdgeInsets.fromLTRB(40, 0, 40, 56),

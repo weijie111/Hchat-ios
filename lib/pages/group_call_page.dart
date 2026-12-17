@@ -4,26 +4,36 @@ import 'package:flutter/material.dart';
 
 import '../l10n/app_locale.dart';
 import '../services/call_media.dart';
+import '../services/livekit_call_media.dart';
+import '../services/keep_alive_service.dart';
 import '../services/call_service.dart';
 import '../services/sound_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/call_permissions.dart';
 import '../widgets/app_avatar.dart';
+import '../widgets/app_dialogs.dart';
+import 'webrtc_call_media.dart';
 
 /// 群组通话页（语音头像宫格 / 视频视频宫格）。
 ///
 /// - 参与人来自 CallService.participants（join/leave/sdp 驱动实时增减）；
 /// - 媒体引擎按后台 call_engine 选择（TRTC 房间原生多人 / WebRTC Mesh）；
-/// - 入口：主叫 chat_page 发 startGroupCall 后进入；被叫 incoming_call_page
+/// - 入口：主叫 chat_page 发群邀请后进入；被叫 incoming_call_page
 ///   accept 后进入（此时已 connected，直接进房）。
 class GroupCallPage extends StatefulWidget {
-  const GroupCallPage({super.key});
+  final CallState call;
+  const GroupCallPage({super.key, required this.call});
 
   @override
   State<GroupCallPage> createState() => _GroupCallPageState();
 }
 
 class _GroupCallPageState extends State<GroupCallPage> {
+  bool _ending = false;
+  bool get _active =>
+      mounted &&
+      !_ending &&
+      CallService.instance.isCurrent(widget.call.session);
   int _seconds = 0;
   bool _muted = false;
   bool _cameraOff = false;
@@ -45,21 +55,24 @@ class _GroupCallPageState extends State<GroupCallPage> {
 
   String get _myId => CallService.instance.myId;
 
-  bool get _isVideo => CallService.instance.state.value?.callType == 'video';
+  bool get _isVideo => widget.call.callType == 'video';
 
-  String? get _roomTitle => CallService.instance.state.value?.peerName;
+  String? get _roomTitle => widget.call.peerName;
 
   @override
   void initState() {
     super.initState();
-    _status = _t('groupCallWaiting');
     _sub = CallService.instance.events.listen(_onCallEvent);
-    _prepare();
+    if (_active) {
+      _prepare();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _closeRoute());
+    }
   }
 
   void _onCallEvent(CallEvent e) {
-    final s = CallService.instance.state.value;
-    if (s == null || e.convId != s.convId) return;
+    if (_ending || e.convId != widget.call.convId) return;
+    if (e.action == CallAction.accept && !_active) return;
     switch (e.action) {
       case CallAction.accept:
         // 群通话：首个成员接听即进房（自己接听时 accept 已在 accept() 处理）
@@ -75,14 +88,33 @@ class _GroupCallPageState extends State<GroupCallPage> {
   Future<void> _prepare() async {
     try {
       final cfg = await CallService.instance.ensureConfig();
+      if (!_active) return;
       if (cfg.trtcUsable || cfg.webrtcUsable || cfg.livekitUsable) {
         _engineReady = true;
         _media = createCallMedia(
           engine: cfg.engine,
           iceServers: cfg.iceServers,
         );
-        _media!.onSignalOut =
-            (sig) => CallService.instance.sendMediaSignal(sig);
+        final engine = _media;
+        if (engine is LiveKitCallMedia) {
+          engine.onPeers = (ids) {
+            if (_active)
+              CallService.instance.syncGroupPeers(widget.call.session, ids);
+          };
+          engine.onDisconnected = () {
+            if (_active) _fail('通话连接已断开');
+          };
+          engine.onReconnecting = (retrying) {
+            if (!_active) return;
+            setState(() {
+              _connecting = retrying;
+              _status = retrying ? '正在重新连接…' : _t('videoCallInProgress');
+            });
+          };
+        }
+        _media!.onSignalOut = (sig) {
+          if (_active) CallService.instance.sendMediaSignal(sig);
+        };
         CallService.instance.mediaSignalHandler =
             (sig) => _media?.onSignalIn(sig);
       }
@@ -100,59 +132,64 @@ class _GroupCallPageState extends State<GroupCallPage> {
       }
     } catch (e) {
       _prepared = true;
-      _setStatus(_t('videoCallStartFailed', {'error': '$e'}));
+      if (_active) _fail('通话初始化失败');
     }
   }
 
   Future<void> _enterRoom() async {
-    if (_enteredRoom || !mounted) return;
-    if (!_prepared) return;
+    if (_enteredRoom || !_active || !_prepared) return;
     if (!_engineReady) {
-      debugPrint('[GroupCall] 通话引擎未配置');
-      setState(() => _status = _t('videoCallTrtcNotConfigured'));
-      _startTimer();
+      _fail('通话引擎不可用');
       return;
     }
     _enteredRoom = true;
     try {
-      if (_isVideo) {
-        // 权限拆分：麦克风是底线（拒绝才失败）；摄像头被拒降级为纯语音 +
-        // 仅接收对方画面（宫格显示头像占位），不再挂死通话
-        final perms = await CallPermissions.ensureForVideoSplit();
-        if (!perms.mic) {
-          _setStatus(_t('videoCallNeedPermissions'));
-          return;
-        }
-        _hasCamera = perms.cam;
-      } else {
-        final granted = await CallPermissions.ensureForVoice();
-        if (!granted) {
-          _setStatus(_t('voiceCallNeedMicPermission'));
-          return;
-        }
+      await SoundService.instance.stopRingback();
+      if (!_active) return;
+      final perms =
+          await CallPermissions.checkMedia(widget.call.callType == 'video');
+      if (!_active) return;
+      if (!perms.mic) {
+        _fail(_t('callPermMicTitle'));
+        return;
       }
+      _hasCamera = perms.cam;
+      _cameraOff = !perms.cam;
+      await KeepAliveService.startCallCapture(perms.cam);
+      if (!_active) return;
       final media = _media!;
+      if (media is WebRtcCallMedia)
+        media.receiveVideo = widget.call.callType == 'video';
       final err = await media.join(
-        roomId: CallService.instance.state.value?.convId ?? '1',
+        roomId: widget.call.convId,
         myId: _myId,
-        isVideo: _isVideo,
+        isVideo: _isVideo && perms.cam,
         trtcSig: CallService.instance.config?.trtcSig,
       );
-      if (err != null) {
-        _setStatus(err);
+      if (!_active) {
+        await media.leave();
         return;
+      }
+      if (err != null) {
+        _fail(err);
+        return;
+      }
+      if (media is LiveKitCallMedia && media.localVideoTrack() == null) {
+        _cameraOff = true;
+      }
+      if (widget.call.callType == 'video' && !widget.call.isCaller && _cameraOff) {
+        AppDialogs.toast(context, _t('videoCallCamFallback'));
       }
       setState(() {
         _connecting = false;
         _status = _t('videoCallInProgress');
       });
-      SoundService.instance.stopRingback(); // 停止回铃音
-      SoundService.instance.playCallConnected(); // 接通提示音
+      if (media is! LiveKitCallMedia) SoundService.instance.playCallConnected();
       _startTimer();
       // 媒体就绪 → 广播 join（房内已有成员向自己 offer）
       await CallService.instance.notifyMediaJoined();
-    } catch (e) {
-      _setStatus(_t('videoCallEnterRoomFailed', {'error': '$e'}));
+    } catch (_) {
+      if (_active) _fail('无法加入通话');
     }
   }
 
@@ -166,35 +203,43 @@ class _GroupCallPageState extends State<GroupCallPage> {
     });
   }
 
-  void _setStatus(String s) {
+  void _fail(String message) {
+    if (!_active) return;
+    unawaited(CallService.instance.hangup());
+    _finish(message);
+  }
+
+  void _closeRoute() {
     if (!mounted) return;
-    setState(() {
-      _status = s;
-      _connecting = true;
-    });
+    final route = ModalRoute.of(context);
+    if (route != null && route.isActive)
+      Navigator.of(context).removeRoute(route);
   }
 
   void _finish(String msg) {
-    if (!mounted) return;
+    if (!mounted || _ending) return;
+    _ending = true;
     _timer?.cancel();
-    SoundService.instance.stopRingback(); // 停止回铃音
-    SoundService.instance.playHangup(); // 通话结束提示音
+    SoundService.instance.stopRingback();
+    _media?.leave();
+    _media = null;
     setState(() {
       _status = msg;
       _connecting = true;
     });
-    Future.delayed(const Duration(milliseconds: 1200), () {
-      if (mounted) Navigator.of(context).pop();
-    });
+    Future.delayed(const Duration(milliseconds: 1200), _closeRoute);
   }
 
   @override
   void dispose() {
     _sub?.cancel();
     _timer?.cancel();
-    CallService.instance.mediaSignalHandler = null;
+    if (_active) {
+      SoundService.instance.stopRingback();
+      unawaited(CallService.instance.hangup());
+    }
+    _ending = true;
     _media?.leave();
-    SoundService.instance.stopRingback(); // 兜底：离开页面确保回铃停止
     super.dispose();
   }
 
@@ -205,24 +250,36 @@ class _GroupCallPageState extends State<GroupCallPage> {
   }
 
   Future<void> _hangup() async {
+    if (!_active) return;
+    _ending = true;
     _timer?.cancel();
-    SoundService.instance.stopRingback(); // 停止回铃音
-    SoundService.instance.playHangup(); // 主动挂断提示音
-    await CallService.instance.hangup();
-    if (mounted) Navigator.of(context).pop();
+    SoundService.instance.stopRingback();
+    unawaited(CallService.instance.hangup());
+    _closeRoute();
   }
 
   Future<void> _toggleMute() async {
+    if (!_active || _connecting) return;
     setState(() => _muted = !_muted);
-    await _media?.setMuted(_muted);
+    final media = _media;
+    await media?.setMuted(_muted);
+    if (_active && media is LiveKitCallMedia) {
+      setState(() => _muted = !media.microphoneEnabled);
+    }
   }
 
   Future<void> _toggleCamera() async {
+    if (!_active || _connecting) return;
     setState(() => _cameraOff = !_cameraOff);
-    await _media?.setCameraOn(!_cameraOff);
+    final media = _media;
+    await media?.setCameraOn(!_cameraOff);
+    if (_active && media is LiveKitCallMedia) {
+      setState(() => _cameraOff = !media.cameraEnabled);
+    }
   }
 
   Future<void> _switchCamera() async {
+    if (!_active || _connecting || _cameraOff) return;
     setState(() => _flipCam = !_flipCam);
     await _media?.switchCamera();
   }
@@ -309,12 +366,15 @@ class _GroupCallPageState extends State<GroupCallPage> {
     Widget content;
     if (isMe && (_cameraOff || !_hasCamera)) {
       content = _cellAvatar(p, size: 56);
-    } else if (!_enteredRoom || !_engineReady) {
+    } else if (!_enteredRoom || !_engineReady || _media == null) {
       content = _cellAvatar(p, size: 56);
     } else if (isMe) {
       content = _media!.localVideo();
     } else {
-      content = _media!.remoteVideo(p.id);
+      final engine = _media!;
+      content = engine is LiveKitCallMedia
+          ? engine.remoteOrAvatar(p.id, _cellAvatar(p, size: 56))
+          : engine.remoteVideo(p.id);
     }
     return Container(
       decoration: BoxDecoration(

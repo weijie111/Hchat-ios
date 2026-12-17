@@ -78,7 +78,9 @@ class CallState {
   /// （主叫秒挂 + 显示「对方已拒绝」）。
   final int createdAtMs;
 
-  const CallState({
+  final Object session;
+  CallState({
+    Object? session,
     required this.convId,
     required this.callType,
     required this.peerName,
@@ -89,13 +91,14 @@ class CallState {
     this.engine = 'trtc',
     this.callerName = '',
     this.createdAtMs = 0,
-  });
+  }) : session = session ?? Object();
 
   CallState copyWith({CallPhase? phase}) => CallState(
         convId: convId,
         callType: callType,
         peerName: peerName,
         peerAvatar: peerAvatar,
+        session: session,
         phase: phase ?? this.phase,
         isCaller: isCaller,
         isGroup: isGroup,
@@ -183,7 +186,19 @@ class CallService {
   final _events = StreamController<CallEvent>.broadcast();
   Stream<CallEvent> get events => _events.stream;
 
-  VoidCallback? _wsCancel;
+  VoidCallback? _wsCancel, _updateCancel, _reconnectCancel;
+  final _recent = <String>{};
+  final _early = <Map<String, dynamic>>[];
+  final _earlyUpdates = <String, Map<String, dynamic>>{};
+  int _generation = 0;
+  bool isCurrent(Object session) => state.value?.session == session;
+
+  void _remember(String id) {
+    if (id.isEmpty) return;
+    _recent.add(id);
+    if (_recent.length > 128) _recent.remove(_recent.first);
+  }
+
   String _myId = '';
   Timer? _ringTimer;
   DateTime? _connectedAt;
@@ -213,13 +228,16 @@ class CallService {
 
   /// 登录后调用：登记自己的 ID + 挂上全局 WS 监听
   Future<void> attach() async {
-    await _ensureMyId();
+    _updateCancel ??= GlobalWs.instance.onCallUpdate(_onUpdate);
+    _reconnectCancel ??= GlobalWs.instance.onReconnected(refreshCurrent);
     _wsCancel ??= GlobalWs.instance.onMessage(_onWsMessage);
     GlobalWs.instance.ensureConnected();
+    await _ensureMyId();
   }
 
   /// 自己的 ID（用于过滤自己信令的回显，避免把自己发的 invite 当成来电）
   Future<void> _ensureMyId() async {
+    final generation = _generation;
     if (_myId.isNotEmpty) return;
     // 进程内缓存命中直接用（一次登录会话只拉一次 /user/profile）
     final cached = UserCache.myId;
@@ -230,38 +248,32 @@ class CallService {
     try {
       final r = await ApiClient.instance.get('/api/v1/user/profile');
       final d = (r.data['data'] as Map<String, dynamic>?);
+      if (generation != _generation) return;
       UserCache.setMyProfile(d ?? {});
       _myId = d?['id']?.toString() ?? '';
     } catch (_) {}
   }
 
   void detach() {
+    _generation++;
     _wsCancel?.call();
-    _wsCancel = null;
-    _ringTimer?.cancel();
-    _ringTimer = null;
-    state.value = null;
+    _updateCancel?.call();
+    _reconnectCancel?.call();
+    _wsCancel = _updateCancel = _reconnectCancel = null;
+    final previous = state.value;
+    _reset();
+    if (previous != null) _emit(CallEvent(CallAction.hangup, previous.convId));
+    _recent.clear();
   }
 
-  /// 退出登录 / 切换账号：把通话相关的全局态彻底清干净。
-  /// 不清的话 `_myId` 仍是上一个账号，接听来电时会把自己的信令回显误判成对方来电。
   Future<void> resetSession() async {
-    _ringTimer?.cancel();
-    _ringTimer = null;
-    _connectedAt = null;
-    _callSeconds = 0;
-    _joinTs = 0;
-    state.value = null;
-    participants.value = const [];
-    mediaSignalHandler = null;
     detach();
-    _myId = ''; // 换号登录必须清空，否则 attach 时会复用旧 ID
+    _myId = '';
+    config = null;
   }
 
-  // ============================ 引擎配置 ============================
-
-  /// 拉取通话引擎配置并归一化（一次通话只拉一次；TRTC 模式顺带签 usersig）
   Future<CallConfig> ensureConfig() async {
+    final generation = _generation;
     final cached = config;
     if (cached != null) return cached;
     var engine = 'trtc';
@@ -297,104 +309,114 @@ class CallService {
         livekitUrl = lk?['url']?.toString() ?? '';
       }
     } catch (_) {}
-    config = CallConfig(
+    final result = CallConfig(
       engine: engine,
       trtcEnabled: trtcEnabled,
       trtcSig: trtcSig,
       iceServers: iceServers,
       livekitUrl: livekitUrl,
     );
-    return config!;
+    if (generation == _generation &&
+        (result.livekitUsable || result.webrtcUsable || result.trtcUsable)) {
+      config = result;
+    }
+    return result;
   }
 
   // ============================ 主叫 ============================
 
-  /// 发起单聊通话：发 invite 信令，进入 outgoing（等待对方接听）
-  Future<void> startCall({
+  Future<bool> _signalingReady() async {
+    final ws = GlobalWs.instance;
+    if (ws.isAlive) return true;
+    ws.reconnectIfNeeded();
+    for (var i = 0; i < 40 && !ws.isAlive; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    return ws.isAlive;
+  }
+
+  /// 发起单聊或群通话，收到发送确认后打开通话页。
+  Future<CallState?> startCall({
     required String convId,
     required String callType,
     required String peerName,
     String peerAvatar = '',
+    bool isGroup = false,
   }) async {
-    // 通话开始 → 暂停静音保活音频，避免与通话音频抢焦点（见 keep_alive_service）
-    KeepAliveService.pauseSilentAudio();
-    config = await ensureConfig();
-    // invite 信令必须带【主叫自己】的昵称/头像：
-    // 2026-09-17 用户实测：旧实现把 peerName（= 会话对方 = 被叫的名字）当成
-    // callerName 塞进信令，被叫 A 的来电页/接听页显示的是 A 自己。
-    // 正确语义见 startGroupCall：从 UserCache 取主叫本人信息；
-    // peerName/peerAvatar 参数只用于主叫自己的等待页展示。
+    final generation = _generation;
+    if (state.value != null || convId.isEmpty) return null;
+    await attach();
+    if (!await _signalingReady()) return null;
+    final cfg = await ensureConfig();
+    if (generation != _generation ||
+        state.value != null ||
+        _myId.isEmpty ||
+        !(cfg.livekitUsable || cfg.webrtcUsable || cfg.trtcUsable)) return null;
     final me = UserCache.myProfileData;
-    final myName = me?['nickname']?.toString() ?? '';
-    final myAvatar = me?['avatar']?.toString() ?? '';
+    final name = me?['nickname']?.toString() ?? '';
+    final avatar = me?['avatar']?.toString() ?? '';
+    final call = CallState(
+        convId: convId,
+        callType: callType,
+        peerName: peerName,
+        peerAvatar: peerAvatar,
+        phase: CallPhase.outgoing,
+        isCaller: true,
+        isGroup: isGroup,
+        engine: cfg.engine,
+        callerName: name,
+        createdAtMs: DateTime.now().millisecondsSinceEpoch);
+    state.value = call;
+    if (isGroup)
+      _setParticipants(
+          [CallParticipant(id: _myId, name: name, avatar: avatar)]);
+    await KeepAliveService.pauseSilentAudio();
+    if (!isCurrent(call.session)) return null;
     final mid = await _sendSignal(
-      convId: convId,
-      action: CallAction.invite,
-      callType: callType,
-      callerName: myName,
-      callerAvatar: myAvatar,
-    );
-    if (mid != null && mid.isNotEmpty) _inviteMsgId = mid;
-    state.value = CallState(
-      convId: convId,
-      callType: callType,
-      peerName: peerName,
-      peerAvatar: peerAvatar,
-      phase: CallPhase.outgoing,
-      isCaller: true,
-      engine: config?.engine ?? 'trtc',
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
-    );
+        convId: convId,
+        action: CallAction.invite,
+        callType: callType,
+        callerName: name,
+        callerAvatar: avatar,
+        extras: {
+          'engine': cfg.engine,
+          if (isGroup) ...{
+            'group': true,
+            'groupName': peerName,
+            'groupAvatar': peerAvatar
+          }
+        });
+    if (!isCurrent(call.session)) return null;
+    if (mid == null) {
+      _reset();
+      return null;
+    }
+    _inviteMsgId = mid;
+    _remember(mid);
+    final update = _earlyUpdates[mid];
+    _earlyUpdates.clear();
+    if (update != null) _onUpdate(update);
+    if (!isCurrent(call.session)) return null;
     _startRingTimeout(convId);
+    // 对方的即时应答可能比发送接口的 HTTP 响应更早到达。
+    final pending = _early.toList();
+    _early.clear();
+    for (final frame in pending) {
+      if (!isCurrent(call.session)) return null;
+      await _onWsMessage(frame);
+    }
+    return isCurrent(call.session) ? state.value : null;
   }
 
-  /// 发起群组通话：邀请全群成员（room 即会话），信令带 group:true
-  Future<void> startGroupCall({
-    required String convId,
-    required String callType,
-    required String groupName,
-    String groupAvatar = '',
-  }) async {
-    // 通话开始 → 暂停静音保活音频，避免与通话音频抢焦点（见 keep_alive_service）
-    KeepAliveService.pauseSilentAudio();
-    config = await ensureConfig();
-    final me = UserCache.myProfileData;
-    final myName = me?['nickname']?.toString() ?? '';
-    final myAvatar = me?['avatar']?.toString() ?? '';
-    final gMid = await _sendSignal(
-      convId: convId,
-      action: CallAction.invite,
-      callType: callType,
-      callerName: myName,
-      callerAvatar: myAvatar,
-      extras: {
-        'group': true,
-        'groupName': groupName,
-        'groupAvatar': groupAvatar,
-      },
-    );
-    if (gMid != null && gMid.isNotEmpty) _inviteMsgId = gMid;
-    state.value = CallState(
-      convId: convId,
-      callType: callType,
-      peerName: groupName,
-      peerAvatar: groupAvatar,
-      phase: CallPhase.outgoing,
-      isCaller: true,
-      isGroup: true,
-      engine: config?.engine ?? 'trtc',
-      callerName: myName,
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
-    );
-    _setParticipants(
-        [CallParticipant(id: _myId, name: myName, avatar: myAvatar)]);
-    _startRingTimeout(convId);
-  }
-
-  void _startRingTimeout(String convId) {
+  void _startRingTimeout(String convId, [int seconds = _ringTimeoutSec]) {
     _ringTimer?.cancel();
-    _ringTimer = Timer(const Duration(seconds: _ringTimeoutSec), () {
+    _ringTimer = Timer(Duration(seconds: seconds), () {
       final s = state.value;
+      if (s != null && s.convId == convId && s.phase == CallPhase.incoming) {
+        // accept 有独立超时，回包后再决定是否清理这次来电。
+        if (!_accepting) _reset();
+        return;
+      }
       if (s != null && s.convId == convId && s.phase == CallPhase.outgoing) {
         _sendSignal(
             convId: convId,
@@ -412,17 +434,41 @@ class CallService {
 
   // ============================ 被叫 ============================
 
-  /// 接听：发 accept，进入 connected
-  Future<void> accept() async {
-    final s = state.value;
-    if (s == null) return;
-    _ringTimer?.cancel();
-    await _sendSignal(
+  CancelToken? _acceptRequest;
+  bool get _accepting => _acceptRequest != null;
+
+  /// 接听确认期间若取消或切换账号，旧响应不得恢复状态。
+  Future<bool> accept(CallState s) async {
+    if (state.value != s || s.phase != CallPhase.incoming) return false;
+    if (!await _signalingReady() || state.value != s || _accepting)
+      return false;
+    if (DateTime.now().millisecondsSinceEpoch - s.createdAtMs >=
+        _ringTimeoutSec * 1000) {
+      _reset();
+      return false;
+    }
+    final inviteId = _inviteMsgId;
+    final request = CancelToken();
+    _acceptRequest = request;
+    final mid = await _sendSignal(
       convId: s.convId,
       action: CallAction.accept,
       callType: s.callType,
-      silent: true, // 纯信令：实时通知主叫即可，不落库成通话记录
-    );
+      silent: true,
+      cancelToken: request,
+    ).timeout(const Duration(seconds: 15), onTimeout: () {
+      request.cancel();
+      return null;
+    });
+    if (_acceptRequest != request) return false;
+    _acceptRequest = null;
+    if (state.value != s || _inviteMsgId != inviteId) return false;
+    if (mid == null) {
+      // 振铃期内仍可重试，已跳过一次性计时器的清理则在这里补上。
+      if (_ringTimer?.isActive != true) _reset();
+      return false;
+    }
+    _ringTimer?.cancel();
     _connectedAt = DateTime.now();
     _callSeconds = 0;
     state.value = s.copyWith(phase: CallPhase.connected);
@@ -434,21 +480,22 @@ class CallService {
       ));
     }
     _emit(CallEvent(CallAction.accept, s.convId));
+    return true;
   }
 
   /// 拒接：发 reject，回到 idle。
   /// 单聊 reject 非 silent：服务端把 invite 记录改写为「对方拒绝接听」。
-  Future<void> reject() async {
-    final s = state.value;
-    if (s == null) return;
+  Future<void> reject(CallState s) async {
+    if (state.value != s || s.phase != CallPhase.incoming) return;
     _ringTimer?.cancel();
-    await _sendSignal(
+    final sent = _sendSignal(
       convId: s.convId,
       action: CallAction.reject,
       callType: s.callType,
       silent: s.isGroup,
     );
     _reset();
+    await sent;
   }
 
   // ============================ 通用 ============================
@@ -462,7 +509,7 @@ class CallService {
     // 先取时长再清 _connectedAt：_elapsedSec() 依赖它，先置 null 会恒得 00:00
     final dur = _elapsedSec();
     _connectedAt = null;
-    final action = s.isGroup
+    final action = s.isGroup && s.phase == CallPhase.connected
         ? CallAction.leave
         : (s.phase == CallPhase.connected
             ? CallAction.hangup
@@ -470,7 +517,7 @@ class CallService {
     // 单聊 hangup/cancel **不 silent**：服务端把 invite 记录原地改写为最终态
     // （接通挂断 = 带时长的「语音通话 00:05」；未接取消 = 「通话未接通」），
     // 不再新增第二条通话记录。群 leave 是纯信令，只转发不落库。
-    await _sendSignal(
+    final sent = _sendSignal(
       convId: s.convId,
       action: action,
       callType: s.callType,
@@ -479,6 +526,7 @@ class CallService {
       silent: s.isGroup,
     );
     _reset();
+    await sent;
   }
 
   int _elapsedSec() {
@@ -488,6 +536,8 @@ class CallService {
   }
 
   void _reset() {
+    _acceptRequest?.cancel();
+    _acceptRequest = null;
     _ringTimer?.cancel();
     _ringTimer = null;
     _connectedAt = null;
@@ -496,26 +546,11 @@ class CallService {
     mediaSignalHandler = null;
     _joinTs = 0;
     _callSeconds = 0;
+    _early.clear();
+    _earlyUpdates.clear();
     _inviteMsgId = '';
     // 通话结束 → 恢复静音保活音频（若前台服务仍在运行）
     KeepAliveService.resumeSilentAudio();
-  }
-
-  /// 通话页 dispose 兜底清理（2026-12-16）：
-  /// 通话页被异常关闭（系统返回键 / 切后台被系统回收）时 dispose 不会走正常
-  /// 挂断流程，`state` 会残留成僵尸状态，导致下一次来电被 _onInvite 误判占线
-  /// 拒接（主叫「对方已拒绝」秒挂）。这里在页面销毁时，若 state 还停在本次
-  /// 通话且尚未结束，就同步清掉本地状态，防残留。
-  /// 不发信令：页面已销毁，对端会由振铃超时/后续信令自行收敛。
-  void forceCleanup(String? convId) {
-    final s = state.value;
-    if (s == null) return;
-    if (convId != null && s.convId != convId) return; // 已切到别的通话，不误清
-    if (s.phase == CallPhase.connected) {
-      // 接通中页面被异常销毁：也清掉，避免残留 connected 僵尸态
-      // （对端会因收不到媒体/心跳而超时挂断）
-    }
-    _reset();
   }
 
   void _emit(CallEvent e) {
@@ -563,14 +598,28 @@ class CallService {
 
   // ============================ 参与人 ============================
 
+  void syncGroupPeers(Object session, Set<String> ids) {
+    if (!isCurrent(session) || !state.value!.isGroup) return;
+    final known = {for (final p in participants.value) p.id: p};
+    _setParticipants([
+      for (final id in {_myId, ...ids}) known[id] ?? CallParticipant(id: id)
+    ]);
+  }
+
   void _setParticipants(List<CallParticipant> list) {
     participants.value = List.unmodifiable(list);
   }
 
   void _addParticipant(CallParticipant p) {
     final list = [...participants.value];
-    if (list.any((e) => e.id == p.id)) return;
-    list.add(p);
+    final index = list.indexWhere((e) => e.id == p.id);
+    if (index < 0) {
+      list.add(p);
+    } else if (p.name.isNotEmpty || p.avatar.isNotEmpty) {
+      list[index] = p;
+    } else {
+      return;
+    }
     _setParticipants(list);
   }
 
@@ -580,16 +629,88 @@ class CallService {
 
   // ============================ 收信令 ============================
 
+  void _onUpdate(Map<String, dynamic> m) {
+    final id = m['msgId']?.toString() ?? '';
+    if (id.isEmpty) return;
+    _remember(id);
+    final s = state.value;
+    if (s != null &&
+        s.isCaller &&
+        _inviteMsgId.isEmpty &&
+        s.convId == m['conversationId']?.toString() &&
+        _earlyUpdates.length < 16) {
+      _earlyUpdates[id] = m;
+      return;
+    }
+    if (id != _inviteMsgId ||
+        s == null ||
+        s.isGroup ||
+        s.convId != m['conversationId']?.toString()) return;
+    try {
+      final raw = m['content'];
+      final status = (raw is String ? jsonDecode(raw) : raw)['status'];
+      if (status == 'rejected' && s.phase == CallPhase.connected) return;
+      if (!['rejected', 'missed', 'done'].contains(status)) return;
+      _reset();
+      _emit(CallEvent(
+          status == 'rejected'
+              ? CallAction.reject
+              : status == 'missed'
+                  ? CallAction.cancel
+                  : CallAction.hangup,
+          s.convId));
+    } catch (_) {}
+  }
+
+  void refreshCurrent() {
+    final s = state.value;
+    if (s != null && !s.isGroup && _inviteMsgId.isNotEmpty) {
+      unawaited(recoverInvite(s.convId, _inviteMsgId, refreshOnly: true));
+    }
+  }
+
+  // 推送只是线索，必须用当前账号可见的服务器记录核对邀请和结束状态。
+  Future<bool> recoverInvite(String convId, String id,
+      {bool refreshOnly = false}) async {
+    if (id.isEmpty || convId.isEmpty) return false;
+    if (!refreshOnly && _recent.contains(id)) return id == _inviteMsgId;
+    final generation = _generation;
+    try {
+      final r = await ApiClient.instance.get('/api/v1/message/history',
+          query: {'convId': convId, 'limit': 80});
+      if (generation != _generation) return false;
+      for (final m
+          in (r.data['data'] as List).whereType<Map<String, dynamic>>()) {
+        if (m['msgId']?.toString() != id ||
+            m['conversationId']?.toString() != convId ||
+            m['type'] != 7) continue;
+        final raw = m['content'];
+        final sig = raw is String ? jsonDecode(raw) : raw;
+        if (sig['status'] != null) {
+          _onUpdate(m);
+        } else if (!refreshOnly &&
+            sig['action'] == CallAction.invite &&
+            DateTime.tryParse(m['createdAt']?.toString() ?? '') != null) {
+          await _onWsMessage(m);
+        }
+        break;
+      }
+    } catch (_) {}
+    return _inviteMsgId == id;
+  }
+
   Future<void> _onWsMessage(Map<String, dynamic> m) async {
     // 只处理通话信令 type=7
-    final type = (m['type'] as num?)?.toInt();
+    final type = int.tryParse(m['type'].toString());
     if (type != 7) return;
 
     // 自己 ID 未知时补拉一次，否则会把自己的信令回显当成对方来电
-    await _ensureMyId();
+    final generation = _generation;
+    if (_myId.isEmpty) await _ensureMyId();
+    if (_myId.isEmpty || generation != _generation) return;
     final senderId = m['senderId']?.toString() ?? '';
     // 自己的回显忽略
-    if (senderId.isNotEmpty && senderId == _myId) return;
+    if (senderId.isEmpty) return;
 
     final convId = m['conversationId']?.toString() ?? '';
     if (convId.isEmpty) return;
@@ -603,37 +724,73 @@ class CallService {
     } catch (_) {
       return;
     }
-    sig['from'] = senderId; // 媒体信令需要知道来源成员
+    sig = {...sig, 'from': senderId};
     final action = sig['action']?.toString() ?? CallAction.invite;
-    final callType = sig['action'] == CallAction.invite
-        ? (sig['callType']?.toString() ?? 'voice')
-        : (state.value?.callType ?? sig['callType']?.toString() ?? 'voice');
-    final isGroupSig = sig['group'] == true;
-
+    if (action == CallAction.invite &&
+        !['voice', 'video'].contains(sig['callType'])) return;
+    final mid = m['msgId']?.toString() ?? '';
+    final ref = sig['inviteMsgId']?.toString() ?? '';
+    final current = state.value;
+    if (senderId == _myId) {
+      // 同账号另一设备已经应答。
+      if (current?.phase == CallPhase.incoming &&
+          current?.convId == convId &&
+          ref.isNotEmpty &&
+          ref == _inviteMsgId &&
+          (action == CallAction.accept || action == CallAction.reject) &&
+          !_accepting) _reset();
+      return;
+    }
+    if (action == CallAction.invite) {
+      if (sig['status'] != null || _recent.contains(mid)) return;
+      final created = DateTime.tryParse(m['createdAt']?.toString() ?? '');
+      final ts =
+          created?.millisecondsSinceEpoch ?? int.tryParse('${sig['ts']}') ?? 0;
+      int ageSeconds() =>
+          ts > 0 ? (DateTime.now().millisecondsSinceEpoch - ts) ~/ 1000 : 0;
+      var age = ageSeconds();
+      if (age >= _ringTimeoutSec) return;
+      // 同一会话重拨时若漏收了上次 cancel，先核实旧记录，不能凭新帧打断正在接听的电话。
+      if (current != null &&
+          current.convId == convId &&
+          !current.isGroup &&
+          current.phase == CallPhase.incoming &&
+          _inviteMsgId.isNotEmpty &&
+          mid.isNotEmpty &&
+          mid != _inviteMsgId &&
+          !_accepting) {
+        await recoverInvite(convId, _inviteMsgId, refreshOnly: true);
+        age = ageSeconds();
+        if (age >= _ringTimeoutSec ||
+            generation != _generation ||
+            _recent.contains(mid)) return;
+      }
+      _remember(mid);
+      _onInvite(convId, sig, sig['callType']?.toString() ?? 'voice',
+          sig['group'] == true, mid, _ringTimeoutSec - (age > 0 ? age : 0));
+      return;
+    }
+    if (current == null || current.convId != convId) return;
+    // 会话广播的定向信令须在早期缓存、补成员和媒体分发之前过滤。
+    if (action == CallAction.sdp || action == CallAction.ice) {
+      final to = sig['to']?.toString() ?? '';
+      if (to.isNotEmpty && to != _myId) return;
+    }
+    if (current.isCaller && _inviteMsgId.isEmpty) {
+      if (_early.length < 80) _early.add(m);
+      return;
+    }
+    if (ref.isNotEmpty && ref != _inviteMsgId) return;
+    if (ref.isEmpty && _inviteMsgId.isNotEmpty) {
+      // 兼容不带引用的旧端，用服务器时间过滤明显早于本次拨号的延迟帧。
+      final created = DateTime.tryParse(m['createdAt']?.toString() ?? '');
+      if (created != null &&
+          created.millisecondsSinceEpoch + 3000 < current.createdAtMs) return;
+    }
     switch (action) {
-      case CallAction.invite:
-        // 自己 invite 的 WS 回显/重复帧：msgId 与自己刚发出的 invite 相同。
-        // 绝不能当成新来电走占线拒接（会把这通电话改写成「对方拒绝接听」，
-        // 实测「一拨就提示被拒绝、对方还在响铃」就是它）。
-        final mid = m['msgId']?.toString() ?? '';
-        if (mid.isNotEmpty && mid == _inviteMsgId) return;
-        if (mid.isNotEmpty) _inviteMsgId = mid;
-        _onInvite(convId, sig, callType, isGroupSig);
-        break;
-
       case CallAction.accept:
-        final s = state.value;
-        if (s == null || s.convId != convId) return;
-        if (s.isGroup) {
-          // 群通话：成员接听只停主叫的等待态，不互相影响
-          if (s.isCaller && s.phase != CallPhase.connected) {
-            _ringTimer?.cancel();
-            _connectedAt = DateTime.now();
-            state.value = s.copyWith(phase: CallPhase.connected);
-            _emit(CallEvent(CallAction.accept, convId));
-          }
-          return;
-        }
+        final s = current;
+        if (!s.isCaller || s.phase != CallPhase.outgoing) return;
         _ringTimer?.cancel();
         _connectedAt = DateTime.now();
         _callSeconds = 0;
@@ -644,7 +801,7 @@ class CallService {
       case CallAction.reject:
         final s = state.value;
         if (s == null || s.convId != convId) return;
-        if (s.isGroup) return; // 群通话：有人拒绝不影响其他人
+        if (s.isGroup || !s.isCaller || s.phase != CallPhase.outgoing) return;
         _reset();
         _emit(CallEvent(action, convId));
         break;
@@ -684,41 +841,20 @@ class CallService {
   }
 
   void _onInvite(String convId, Map<String, dynamic> sig, String callType,
-      bool isGroupSig) {
-    // 已在通话中 → 直接回 busy（用 reject 语义）。
-    // 非 silent：让服务端把这条新 invite 记录改写为「对方拒绝接听」。
-    if (state.value != null) {
-      final cur = state.value!;
-      // 同一会话且我是主叫 → 这是自己 invite 的回显/重放（HTTP 响应未返回时
-      // 回显先到，mid 比对兜不住），直接忽略，不发占线拒接。
-      if (cur.isCaller && cur.convId == convId) return;
-
-      // 关键修复（2026-12-16）：通话结束后 state 残留的「僵尸状态」会把下一次
-      // 来电误判成占线，发出 reject → 主叫秒挂 + 显示「对方已拒绝」。
-      // 残留根因：通话页被异常关闭（返回键/切后台被系统回收）时 dispose 不走
-      // 正常挂断流程，state 没被 _reset。
-      // 判断依据：只有在「振铃态（outgoing/incoming）且已超过振铃超时时间」时，
-      // 才认定是早已结束的僵尸状态，直接清掉并正常接听新来电；而 connected
-      // （真正进行中的通话）仍按占线拒接。
-      final isRingingPhase =
-          cur.phase == CallPhase.outgoing || cur.phase == CallPhase.incoming;
-      final staleMs = DateTime.now().millisecondsSinceEpoch - cur.createdAtMs;
-      final ringTimeoutMs = _ringTimeoutSec * 1000 + 3000; // 45s + 3s 缓冲
-      if (isRingingPhase && cur.createdAtMs > 0 && staleMs > ringTimeoutMs) {
-        debugPrint('[call] 清理僵尸通话状态 conv=${cur.convId} '
-            'phase=${cur.phase} stale=${staleMs}ms，正常接听新来电');
-        _reset();
-        // 继续走到下方「来电」分支，接听这条新 invite
-      } else {
-        _sendSignal(
-            convId: convId,
-            action: CallAction.reject,
-            callType: callType,
-            silent: false);
+      bool isGroupSig, String mid, int seconds) {
+    final cur = state.value;
+    if (cur != null) {
+      final age = DateTime.now().millisecondsSinceEpoch - cur.createdAtMs;
+      // 忙线与重复投递都不能代表用户拒接，尤其同账号还有其他设备在响铃。
+      if (_accepting ||
+          cur.phase == CallPhase.connected ||
+          age < _ringTimeoutSec * 1000)
         return;
-      }
+      _reset();
+      _emit(CallEvent(CallAction.cancel, cur.convId));
     }
-    // 来电（进入 incoming）→ 暂停静音保活音频，为接听后的通话音频让出焦点
+    _inviteMsgId = mid;
+    _startRingTimeout(convId, seconds);
     KeepAliveService.pauseSilentAudio();
     state.value = CallState(
       convId: convId,
@@ -736,7 +872,8 @@ class CallService {
       isGroup: isGroupSig,
       engine: sig['engine']?.toString() ?? 'trtc',
       callerName: sig['callerName']?.toString() ?? '',
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch -
+          (_ringTimeoutSec - seconds) * 1000,
     );
     if (isGroupSig) {
       _setParticipants([
@@ -782,22 +919,28 @@ class CallService {
 
   // ============================ 发送信令 ============================
 
-  /// 发送信令。返回服务端落库消息的 msgId（invite 落库时非空；纯信令为空），
+  /// 发送信令。服务端成功时返回消息 ID（纯信令也分配 ID），
   /// 主叫用它记住 invite 记录 ID，供结束信令回指。
   Future<String?> _sendSignal({
     required String convId,
     required String action,
     required String callType,
     int duration = 0,
+    CancelToken? cancelToken,
     bool silent = false,
     String? callerName, // invite 信令主叫昵称覆盖（startCall 时 state 还没值）
     String? callerAvatar, // invite 信令主叫头像覆盖
     Map<String, dynamic>? extras, // 群通话/WebRTC 扩展字段
   }) async {
+    final generation = _generation;
+    final inviteId = _inviteMsgId;
+    final call = state.value;
     try {
       final token = await ApiClient.instance.readToken();
+      if (generation != _generation) return null;
       final r = await ApiClient.instance.dio.post(
         '/api/v1/message/send',
+        cancelToken: cancelToken,
         data: {
           'conversationId': convId,
           'type': 7,
@@ -806,11 +949,11 @@ class CallService {
             'callType': callType,
             'roomId': convId,
             'duration': duration,
-            'callerName': callerName ?? state.value?.peerName ?? '',
-            'callerAvatar': callerAvatar ?? state.value?.peerAvatar ?? '',
+            'callerName': callerName ?? call?.peerName ?? '',
+            'callerAvatar': callerAvatar ?? call?.peerAvatar ?? '',
             'ts': DateTime.now().millisecondsSinceEpoch,
             // 结束信令回指 invite 记录（服务端据此原地改写，不新增第二条记录）
-            if (_inviteMsgId.isNotEmpty) 'inviteMsgId': _inviteMsgId,
+            if (inviteId.isNotEmpty) 'inviteMsgId': inviteId,
             if (extras != null) ...extras,
           }),
           // silent=true 的纯信令（accept/join/sdp/ice/群信令）：
@@ -823,7 +966,7 @@ class CallService {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       final d = r.data;
-      if (d is Map) {
+      if (d is Map && d['code'] == 0) {
         final data = d['data'];
         if (data is Map) {
           final mid = data['msgId']?.toString() ?? '';
@@ -836,5 +979,3 @@ class CallService {
     return null;
   }
 }
-
-

@@ -12,6 +12,7 @@ import '../app_navigator.dart';
 import '../config/app_config.dart';
 import '../pages/chat_page.dart';
 import 'api_client.dart';
+import 'call_service.dart';
 import 'app_badge.dart';
 import 'conversation_service.dart';
 
@@ -190,6 +191,7 @@ class PushService with WidgetsBindingObserver {
 
   /// 退出登录：解绑 alias，避免注销后仍收到该账号的离线推送
   Future<void> stop() async {
+    _myId = null;
     if (kIsWeb) return;
     if (_getui != null && _getuiCid != null && _getuiCid!.isNotEmpty) {
       try {
@@ -263,7 +265,6 @@ class PushService with WidgetsBindingObserver {
       onReceiveClientId: (String cid) async {
         _getuiCid = cid;
         regId.value = cid;
-        debugPrint('[PushService] getui cid: $cid');
         await _reportGetuiCid(cid);
       },
       // iOS：通知栏点击回调（App 前台/后台/被杀后点击拉起）
@@ -275,11 +276,14 @@ class PushService with WidgetsBindingObserver {
         _openFromGetuiClick(msg);
       },
       // iOS 透传/前台展示等（当前只用通知样式，空实现）
-      onNotificationMessageArrived: (Map<String, dynamic> msg) async {},
+      onNotificationMessageArrived: (msg) async =>
+          _openFromGetuiClick(msg, received: true),
       onTransmitUserMessageReceive: (Map<String, dynamic> msg) async {},
       onReceivePayload: (Map<String, dynamic> message) async {},
       onRegisterDeviceToken: (String token) async {
-        debugPrint('[PushService] getui deviceToken: $token');
+        if (defaultTargetPlatform == TargetPlatform.iOS && token.isNotEmpty) {
+          gt.registerDeviceToken(token);
+        }
       },
       onReceiveOnlineState: (String online) async {},
       onAppLinkPayload: (String payload) async {},
@@ -287,7 +291,8 @@ class PushService with WidgetsBindingObserver {
       onSetTagResult: (Map<String, dynamic> result) async {},
       onAliasResult: (Map<String, dynamic> result) async {},
       onQueryTagResult: (Map<String, dynamic> result) async {},
-      onWillPresentNotification: (Map<String, dynamic> message) async {},
+      onWillPresentNotification: (message) async =>
+          _openFromGetuiClick(message, received: true),
       onOpenSettingsForNotification: (Map<String, dynamic> message) async {},
       onGrantAuthorization: (String granted) async {},
       onLiveActivityResult: (Map<String, dynamic> result) async {},
@@ -299,7 +304,7 @@ class PushService with WidgetsBindingObserver {
   Future<void> _reportGetuiCid(String cid) async {
     try {
       await _api.reportPushToken('getui', cid);
-      diag.value = '个推 cid 已上报并绑定：$cid';
+      diag.value = '个推设备已绑定';
     } catch (e) {
       diag.value = '个推 cid 上报失败：$e';
     }
@@ -308,7 +313,8 @@ class PushService with WidgetsBindingObserver {
   /// 解析个推通知点击的 payload 并跳转。
   /// 服务端 iOS 侧 extras 在 aps payload 根层（push_channel.ios.payload），
   /// Android 侧在 notification click_type=payload JSON 字符串里。
-  void _openFromGetuiClick(Map<String, dynamic> message) {
+  void _openFromGetuiClick(Map<String, dynamic> message,
+      {bool received = false}) {
     Map<String, dynamic> extras = {};
     final raw = message['payload'];
     if (raw is String && raw.isNotEmpty) {
@@ -320,19 +326,9 @@ class PushService with WidgetsBindingObserver {
       extras = Map<String, dynamic>.from(raw);
     }
     // 兜底：键直接平铺在 message 上（iOS 点击回调常见）
-    extras.putIfAbsent('conversationId', () => message['conversationId'] ?? '');
-    final convId = extras['conversationId']?.toString() ?? '';
-    if (convId.isEmpty || _myId == null || _myId!.isEmpty) return;
-    final convType = int.tryParse(extras['convType']?.toString() ?? '') ?? 1;
-    final item = ConvItem.fromJson({
-      'conversation': {'id': convId, 'type': convType},
-      'conversationName': extras['convName']?.toString() ?? '',
-    });
-    final nav = appNavigatorKey.currentState;
-    if (nav != null) {
-      nav.push(MaterialPageRoute(
-          builder: (_) => ChatPage(conv: item, myId: _myId!)));
-    }
+    _openFromPush({
+      'extras': {...message, ...extras}
+    }, received: received);
   }
 
   dynamic _ensure() {
@@ -342,7 +338,8 @@ class PushService with WidgetsBindingObserver {
     final jpush = JPush.newJPush();
     // 官方要求：addEventHandler 放在 setup 之前
     jpush.addEventHandler(
-      onReceiveNotification: (Map<String, dynamic> message) async {},
+      onReceiveNotification: (message) async =>
+          _openFromPush(message, received: true),
       // 点击通知栏消息（App 在前台/后台被杀后点击拉起）
       onOpenNotification: (Map<String, dynamic> message) async {
         _openFromPush(message);
@@ -361,7 +358,7 @@ class PushService with WidgetsBindingObserver {
           NotificationSettingsIOS(sound: true, alert: true, badge: true));
       // 冷启动场景：点击系统通知拉起 App 的那条通知
       jpush.getLaunchAppNotification().then((launch) {
-        if (launch is Map && launch.isNotEmpty) {
+        if (launch.isNotEmpty) {
           _openFromPush(Map<String, dynamic>.from(launch));
         }
       }).catchError((_) => null);
@@ -373,7 +370,8 @@ class PushService with WidgetsBindingObserver {
 
   /// 解析推送 extras 并跳转到对应会话页
   /// 服务端 extras：conversationId / msgId / senderId / convType / convName
-  void _openFromPush(Map<String, dynamic> message) {
+  Future<void> _openFromPush(Map<String, dynamic> message,
+      {bool received = false}) async {
     Map<String, dynamic> extras = {};
     final raw = message['extras'];
     if (raw is Map) {
@@ -381,9 +379,25 @@ class PushService with WidgetsBindingObserver {
       // Android 自定义 extras 在 cn.jpush.android.EXTRA 子 Map 里，iOS 直接平铺
       final android = raw['cn.jpush.android.EXTRA'];
       if (android is Map) extras = Map<String, dynamic>.from(android);
+      if (android is String) {
+        try {
+          extras = Map<String, dynamic>.from(jsonDecode(android) as Map);
+        } catch (_) {}
+      }
     }
+    extras = {...message, ...extras};
     final convId = extras['conversationId']?.toString() ?? '';
     if (convId.isEmpty || _myId == null || _myId!.isEmpty) return;
+    final uid = _myId!;
+    if (extras['msgType'] == 'call') {
+      final calls = CallService.instance;
+      if (calls.state.value != null && received) return;
+      if (await calls.recoverInvite(
+              convId, extras['msgId']?.toString() ?? '') ||
+          calls.state.value != null ||
+          _myId != uid) return;
+    }
+    if (received) return;
     final convType = int.tryParse(extras['convType']?.toString() ?? '') ?? 1;
     final item = ConvItem.fromJson({
       'conversation': {'id': convId, 'type': convType},
@@ -391,8 +405,8 @@ class PushService with WidgetsBindingObserver {
     });
     final nav = appNavigatorKey.currentState;
     if (nav != null) {
-      nav.push(MaterialPageRoute(
-          builder: (_) => ChatPage(conv: item, myId: _myId!)));
+      nav.push(
+          MaterialPageRoute(builder: (_) => ChatPage(conv: item, myId: uid)));
     }
   }
 }

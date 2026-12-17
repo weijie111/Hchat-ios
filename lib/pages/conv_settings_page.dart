@@ -8,7 +8,6 @@ import 'package:image_picker/image_picker.dart';
 import '../l10n/app_locale.dart';
 import '../config/app_config.dart';
 import '../services/api_client.dart';
-import '../services/call_service.dart';
 import '../services/conversation_service.dart';
 import '../services/friend_service.dart';
 import '../theme/app_theme.dart';
@@ -21,8 +20,7 @@ import 'friend_detail_page.dart';
 import 'group_manage_page.dart';
 import 'group_members_page.dart';
 import 'group_qr_page.dart';
-import 'video_call_page.dart';
-import 'voice_call_page.dart';
+import 'call_navigation.dart';
 import 'moments_page.dart';
 import 'forward_picker_page.dart';
 import 'user_qr_profile_page.dart';
@@ -595,33 +593,8 @@ class _ConvSettingsPageState extends State<ConvSettingsPage> {
         context, isGroup ? t('convSetGroupIdCopied') : t('convSetIdCopied'));
   }
 
-  void _startCall(String type) async {
-    final t = AppLocalizations.of(context).t;
-    final busy = CallService.instance.state.value != null;
-    if (busy) {
-      AppDialogs.toast(context, t('convSetCallBusy'));
-      return;
-    }
-    await CallService.instance.startCall(
-      convId: widget.conv.id,
-      callType: type,
-      peerName: widget.conv.conversationName,
-      peerAvatar: widget.conv.avatarUrl,
-    );
-    if (!mounted) return;
-    final page = type == 'video'
-        ? VideoCallPage(
-            peerName: widget.conv.conversationName,
-            peerAvatar: widget.conv.avatarUrl,
-            convId: widget.conv.id,
-          )
-        : VoiceCallPage(
-            peerName: widget.conv.conversationName,
-            peerAvatar: widget.conv.avatarUrl,
-            convId: widget.conv.id,
-          );
-    Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
-  }
+  Future<void> _startCall(String type) => dialCall(context,convId:widget.conv.id,
+      type:type,name:widget.conv.conversationName,avatar:widget.conv.avatarUrl,group:isGroup);
 
   void _editAnnouncement() async {
     final t = AppLocalizations.of(context).t;

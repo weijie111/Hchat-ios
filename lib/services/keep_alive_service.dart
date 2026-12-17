@@ -30,6 +30,7 @@ class KeepAliveService {
   KeepAliveService._();
   static final KeepAliveService instance = KeepAliveService._();
 
+  static bool _inCall = false;
   bool _inited = false;
 
   /// 进程级初始化：必须在 runApp 之前调用（main.dart），注册通信端口。
@@ -79,6 +80,7 @@ class KeepAliveService {
         // 极低音量音频，让厂商省电策略把本应用当「正在播放媒体」豁免后台冻结，
         // 避免 WS 心跳被冻结后几分钟掉线（物理上冻结无法用前台服务对抗）
         try {
+          if (_inCall) return;
           await const MethodChannel('im_app/rom')
               .invokeMethod('startSilentAudio');
         } catch (_) {}
@@ -97,18 +99,28 @@ class KeepAliveService {
   /// 直接导致麦克风开启失败或音频路由异常，表现为「一打就自动挂断」。
   /// 通话开始前必须停掉静音音频，通话结束后恢复。
   static Future<void> pauseSilentAudio() async {
+    _inCall = true;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await const MethodChannel('im_app/rom').invokeMethod('stopSilentAudio');
     } catch (_) {}
   }
 
+  static Future<void> startCallCapture(bool video) async {
+    if (!_inCall || kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await const MethodChannel('im_app/rom').invokeMethod('startCallCapture', video);
+    } catch (_) {}
+  }
+
   /// 通话结束后恢复静音保活音频（仅在前台服务仍在运行时恢复）。
   static Future<void> resumeSilentAudio() async {
+    _inCall = false;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
+      await const MethodChannel('im_app/rom').invokeMethod('stopCallCapture');
       final running = await FlutterForegroundTask.isRunningService;
-      if (!running) return;
+      if (!running || _inCall) return;
       await const MethodChannel('im_app/rom').invokeMethod('startSilentAudio');
     } catch (_) {}
   }
@@ -176,5 +188,4 @@ class _KeepAliveHandler extends TaskHandler {
   @override
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {}
 }
-
 
